@@ -10,6 +10,54 @@ The goal is simple:
 
 > **Get the readable files off the damaged disk first. Fast.**
 
+## Quick Start
+
+### Run AdaptiveDisk
+
+1. Download `AdaptiveDisk.ps1`.
+2. Right-click `AdaptiveDisk.ps1`.
+3. Select **Run with PowerShell**.
+4. Accept the Windows **User Account Control (UAC)** prompt.
+
+AdaptiveDisk automatically requests Administrator privileges when required.
+
+The interactive recovery wizard will then open:
+
+```text
+[1] List and Select Disk
+[2] Prepare / Update Disk Map
+[3] Show Disk Map
+[4] Copy Recoverable Files
+[5] Show Lost / Bad Files
+[6] Surgical Recovery
+[7] Recover UNMAPPED via NTFS File ID
+[8] Refine BAD Boundaries
+[9] Verify Copied Files
+[10] Status / Report
+[11] Export HTML Report
+[12] Final Recovery Summary
+[13] Self-Test
+[0] Exit
+```
+
+### Run from PowerShell
+
+You can also start AdaptiveDisk manually:
+
+```powershell
+.\AdaptiveDisk.ps1
+```
+
+If the current PowerShell session is not running as Administrator, AdaptiveDisk will automatically relaunch itself with elevated privileges.
+
+### Self-Test
+
+To run the built-in self-test:
+
+```powershell
+.\AdaptiveDisk.ps1 SelfTest
+```
+
 ---
 
 ## Why AdaptiveDisk?
