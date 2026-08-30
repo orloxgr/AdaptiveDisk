@@ -35,16 +35,16 @@ param(
     [ValidateRange(1, 4096)]
     [int]$BoundaryMiB = 8,
 
-    [ValidateRange(100, 600000)]
+    [ValidateRange(1, 600000)]
     [int]$TimeoutMs = 750,
 
     [ValidateRange(100, 600000)]
     [int]$CancelWaitMs = 750,
 
-    [ValidateRange(1, 600000)]
-    [int]$SlowMs = 500,
+    [ValidateSet('VeryFast','Fast','Normal','Slow','VerySlow','Auto','Custom')]
+    [string]$TimeoutProfile = 'Normal',
 
-    [ValidateRange(0, 5)]
+    [ValidateRange(0, 6)]
     [int]$Accuracy = 0,
 
     [ValidateRange(40, 200)]
@@ -66,9 +66,117 @@ param(
     [int]$RefineMiB = 1
 )
 
+# AdaptiveDisk requires Administrator privileges for raw disk and NTFS control operations.
+# If started normally (including Explorer -> Run with PowerShell), relaunch once through UAC.
+function Test-AdaptiveDiskAdministrator {
+    try {
+        $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+        $principal = New-Object Security.Principal.WindowsPrincipal($identity)
+        return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    }
+    catch {
+        return $false
+    }
+}
+
+function Invoke-AdaptiveDiskElevation {
+    param(
+        [Parameter(Mandatory=$true)][hashtable]$BoundParameters
+    )
+
+    if (Test-AdaptiveDiskAdministrator) { return $false }
+    if ([string]::IsNullOrWhiteSpace($PSCommandPath)) {
+        throw 'AdaptiveDisk requires Administrator privileges, but the script path could not be determined for elevation.'
+    }
+
+    $bpCopy = @{}
+    foreach ($entry in $BoundParameters.GetEnumerator()) {
+        if ($entry.Value -is [Management.Automation.SwitchParameter]) {
+            $bpCopy[[string]$entry.Key] = [bool]$entry.Value.IsPresent
+        }
+        else {
+            $bpCopy[[string]$entry.Key] = $entry.Value
+        }
+    }
+
+    # JSON -> Base64 keeps paths/strings intact without relying on fragile native command-line quoting.
+    $json = $bpCopy | ConvertTo-Json -Compress -Depth 6
+    $jsonB64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json))
+    $scriptPathEscaped = $PSCommandPath.Replace("'", "''")
+    $workingDirectory = (Get-Location).Path.Replace("'", "''")
+
+    $launcher = @"
+`$ErrorActionPreference = 'Stop'
+Set-Location -LiteralPath '$workingDirectory'
+`$json = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$jsonB64'))
+`$bound = @{}
+if (-not [string]::IsNullOrWhiteSpace(`$json) -and `$json -ne '{}') {
+    `$obj = ConvertFrom-Json -InputObject `$json
+    foreach (`$prop in `$obj.PSObject.Properties) { `$bound[`$prop.Name] = `$prop.Value }
+}
+& '$scriptPathEscaped' @bound
+exit `$LASTEXITCODE
+"@
+
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($launcher))
+    $powershellExe = Join-Path $PSHOME 'powershell.exe'
+
+    try {
+        Start-Process -FilePath $powershellExe -Verb RunAs -ArgumentList @(
+            '-NoProfile',
+            '-ExecutionPolicy', 'Bypass',
+            '-EncodedCommand', $encoded
+        ) | Out-Null
+    }
+    catch {
+        if ($_.Exception.Message -match 'canceled|cancelled|1223') {
+            throw 'Administrator privileges are required. The UAC elevation request was cancelled.'
+        }
+        throw
+    }
+
+    return $true
+}
+
+$script:OriginalBoundParameters = @{}
+foreach ($entry in $PSBoundParameters.GetEnumerator()) {
+    $script:OriginalBoundParameters[[string]$entry.Key] = $entry.Value
+}
+
+if (Invoke-AdaptiveDiskElevation -BoundParameters $script:OriginalBoundParameters) {
+    exit
+}
+
+function Confirm-AdaptiveDiskDisclaimer {
+    Clear-Host
+    Write-Host 'AdaptiveDisk - IMPORTANT NOTICE' -ForegroundColor Yellow
+    Write-Host ''
+    Write-Host 'This software is provided "AS IS", in good faith, without warranty of any kind.'
+    Write-Host 'Data recovery and raw-disk operations carry inherent risk.'
+    Write-Host ''
+    Write-Host 'To the maximum extent permitted by applicable law, the author(s) and contributors'
+    Write-Host 'shall not be liable for damage to or loss of files, source disks, destination disks,'
+    Write-Host 'other storage devices, the operating system, hardware, or for failed/incomplete'
+    Write-Host 'recovery resulting from use of this software.'
+    Write-Host ''
+    Write-Host 'USE THIS SOFTWARE ENTIRELY AT YOUR OWN RISK.' -ForegroundColor Yellow
+    Write-Host ''
+    $answer = Read-Host 'Type Y to acknowledge and continue'
+    if ($answer -notmatch '^(?i:y)$') {
+        Write-Host 'Cancelled.' -ForegroundColor Yellow
+        exit 2
+    }
+}
+
+Confirm-AdaptiveDiskDisclaimer
+
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-$script:ToolVersion = '0.9.4'
+$script:ToolVersion = '0.9.22'
+$script:ExplicitTimeoutThresholds = ($PSBoundParameters.ContainsKey('TimeoutMs') -or $PSBoundParameters.ContainsKey('CancelWaitMs'))
+$script:AutoTimeoutCalibration = $null
+$script:AutoTimeoutTimer = $null
+$script:AutoTimeoutRuntime = $null
 $script:ActiveMapPath = $null
 $script:MiB = [int64]1048576
 $script:GiB = [int64]1073741824
@@ -96,8 +204,13 @@ function Format-ScanDuration {
     param([double]$Seconds)
     if([double]::IsNaN($Seconds) -or [double]::IsInfinity($Seconds) -or $Seconds -lt 0){ return '--:--:--' }
     $ts=[TimeSpan]::FromSeconds([Math]::Ceiling($Seconds))
-    if($ts.TotalDays -ge 1){ return ('{0}.{1:00}:{2:00}:{3:00}' -f [int]$ts.TotalDays,$ts.Hours,$ts.Minutes,$ts.Seconds) }
-    return ('{0:00}:{1:00}:{2:00}' -f [int]$ts.TotalHours,$ts.Minutes,$ts.Seconds)
+    if($ts.TotalDays -ge 1){
+        # PowerShell numeric casts round rather than truncate, so floor cumulative units explicitly.
+        [int]$days=[int][Math]::Floor($ts.TotalDays)
+        return ('{0}.{1:00}:{2:00}:{3:00}' -f $days,$ts.Hours,$ts.Minutes,$ts.Seconds)
+    }
+    [int]$hours=[int][Math]::Floor($ts.TotalHours)
+    return ('{0:00}:{1:00}:{2:00}' -f $hours,$ts.Minutes,$ts.Seconds)
 }
 
 function Initialize-ScanEta {
@@ -243,11 +356,87 @@ function Assert-Administrator {
 
 function Get-SelectedDisk {
     param([Parameter(Mandatory = $true)][int]$Number)
-    $diskObject = Get-Disk -Number $Number -ErrorAction Stop
-    if ($diskObject.IsBoot -or $diskObject.IsSystem) {
-        throw "PhysicalDrive$Number is the Windows boot/system disk. AdaptiveDisk refuses to scan it."
+    # Source scanning is read-only. Boot/system disks are valid scan sources.
+    return (Get-Disk -Number $Number -ErrorAction Stop)
+}
+
+function Get-DiskIdentityInfo {
+    param([Parameter(Mandatory=$true)]$DiskObject)
+    [string]$model=([string]$DiskObject.FriendlyName).Trim()
+    [string]$serial=([string]$DiskObject.SerialNumber).Trim()
+    [string]$uniqueId=''
+    if($null -ne $DiskObject.PSObject.Properties['UniqueId']){$uniqueId=([string]$DiskObject.UniqueId).Trim()}
+    [bool]$serialUsable=(-not [string]::IsNullOrWhiteSpace($serial) -and $serial -notmatch '^(?i:0+|F+|UNKNOWN|NONE|N/A)$')
+    [string]$pnp=''
+    # Serial is the preferred stable identity. UniqueId is used when serial is absent/generic.
+    # PNPDeviceID is only a last-resort persistent discriminator.
+    if(-not $serialUsable -and [string]::IsNullOrWhiteSpace($uniqueId)){
+        if($null -ne $DiskObject.PSObject.Properties['PnpDeviceId']){$pnp=([string]$DiskObject.PnpDeviceId).Trim()}
+        if([string]::IsNullOrWhiteSpace($pnp)){
+            try{
+                $dd=Get-CimInstance Win32_DiskDrive -Filter ("Index={0}" -f [int]$DiskObject.Number) -ErrorAction Stop | Select-Object -First 1
+                if($null -ne $dd){$pnp=([string]$dd.PNPDeviceID).Trim()}
+            }catch{}
+        }
     }
-    return $diskObject
+    [int64]$size=[int64]$DiskObject.Size
+    [bool]$stable=$true
+    [string]$source=''
+    [string]$key=''
+    if($serialUsable){$source='Serial';$key=$serial}
+    elseif(-not [string]::IsNullOrWhiteSpace($uniqueId)){$source='UniqueId';$key=$uniqueId}
+    elseif(-not [string]::IsNullOrWhiteSpace($pnp)){$source='PNP';$key=$pnp}
+    else{
+        # Last resort: keep simultaneous identical disks separate. This identity may change after renumbering.
+        $source='DiskNumberFallback';$key=[string][int]$DiskObject.Number;$stable=$false
+    }
+    # Model+size protect against a reused identifier being attached to a materially different device.
+    [string]$material=if($source -eq 'DiskNumberFallback'){("SOURCE={0}|KEY={1}|MODEL={2}|SIZE={3}" -f $source,$key,$model,$size)}else{("SOURCE={0}|KEY={1}|SIZE={2}" -f $source,$key,$size)}
+    $sha=[Security.Cryptography.SHA256]::Create()
+    try{$hashBytes=$sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($material))}finally{$sha.Dispose()}
+    [string]$hash=([BitConverter]::ToString($hashBytes)).Replace('-','')
+    return [pscustomobject]@{
+        Identity=('DISK-'+$hash)
+        ShortIdentity=$hash.Substring(0,12)
+        IdentitySource=$source
+        Model=$model
+        Serial=$serial
+        UniqueId=$uniqueId
+        PnpDeviceId=$pnp
+        SizeBytes=$size
+        Stable=$stable
+    }
+}
+
+function Test-MapDiskIdentity {
+    param([Parameter(Mandatory=$true)]$State,[Parameter(Mandatory=$true)]$DiskObject)
+    $current=Get-DiskIdentityInfo -DiskObject $DiskObject
+    if($null -eq $State.PSObject.Properties['Disk'] -or $null -eq $State.Disk){return $false}
+    if([int64]$State.Disk.SizeBytes -ne [int64]$current.SizeBytes){return $false}
+    if($null -ne $State.Disk.PSObject.Properties['DiskIdentity'] -and -not [string]::IsNullOrWhiteSpace([string]$State.Disk.DiskIdentity)){
+        return ([string]$State.Disk.DiskIdentity -eq [string]$current.Identity)
+    }
+    # Legacy v4 maps: only adopt automatically when a real serial is present and matches.
+    [string]$legacySerial=''
+    if($null -ne $State.Disk.PSObject.Properties['SerialNumber']){$legacySerial=([string]$State.Disk.SerialNumber).Trim()}
+    if([string]$current.IdentitySource -ne 'Serial' -or [string]::IsNullOrWhiteSpace($legacySerial) -or [string]::IsNullOrWhiteSpace([string]$current.Serial)){return $false}
+    return ($legacySerial -eq [string]$current.Serial)
+}
+
+function Set-MapDiskIdentity {
+    param([Parameter(Mandatory=$true)]$State,[Parameter(Mandatory=$true)]$DiskObject)
+    $id=Get-DiskIdentityInfo -DiskObject $DiskObject
+    if($null -eq $State.PSObject.Properties['DiskIdentity']){$State|Add-Member -NotePropertyName DiskIdentity -NotePropertyValue ([string]$id.Identity)}else{$State.DiskIdentity=[string]$id.Identity}
+    if($null -eq $State.PSObject.Properties['DiskIdentitySource']){$State|Add-Member -NotePropertyName DiskIdentitySource -NotePropertyValue ([string]$id.IdentitySource)}else{$State.DiskIdentitySource=[string]$id.IdentitySource}
+    if($null -eq $State.Disk.PSObject.Properties['DiskIdentity']){$State.Disk|Add-Member -NotePropertyName DiskIdentity -NotePropertyValue ([string]$id.Identity)}else{$State.Disk.DiskIdentity=[string]$id.Identity}
+    if($null -eq $State.Disk.PSObject.Properties['DiskIdentitySource']){$State.Disk|Add-Member -NotePropertyName DiskIdentitySource -NotePropertyValue ([string]$id.IdentitySource)}else{$State.Disk.DiskIdentitySource=[string]$id.IdentitySource}
+    if($null -eq $State.Disk.PSObject.Properties['UniqueId']){$State.Disk|Add-Member -NotePropertyName UniqueId -NotePropertyValue ([string]$id.UniqueId)}else{$State.Disk.UniqueId=[string]$id.UniqueId}
+    if($null -eq $State.Disk.PSObject.Properties['PnpDeviceId']){$State.Disk|Add-Member -NotePropertyName PnpDeviceId -NotePropertyValue ([string]$id.PnpDeviceId)}else{$State.Disk.PnpDeviceId=[string]$id.PnpDeviceId}
+    $State.Disk.Number=[int]$DiskObject.Number
+    $State.Disk.FriendlyName=[string]$DiskObject.FriendlyName
+    $State.Disk.SerialNumber=[string]$DiskObject.SerialNumber
+    if($null -ne $State.Disk.PSObject.Properties['BusType']){$State.Disk.BusType=[string]$DiskObject.BusType}
+    return $id
 }
 
 function Get-DiskDriveLetters {
@@ -1687,6 +1876,20 @@ function Resolve-LocalFilePath {
     catch { throw "Path must resolve to the local file system: $Path. $($_.Exception.Message)" }
 }
 
+function Get-MapCheckpointPaths {
+    param([Parameter(Mandatory = $true)][string]$FullPath)
+    $result=[System.Collections.Generic.List[string]]::new()
+    if([IO.File]::Exists($FullPath)){$result.Add($FullPath)}
+    [string]$fixed=$FullPath+'.checkpoint'
+    if([IO.File]::Exists($fixed)){$result.Add($fixed)}
+    try{
+        $dir=[IO.Path]::GetDirectoryName($FullPath)
+        $name=[IO.Path]::GetFileName($FullPath)+'.checkpoint.*'
+        foreach($f in [IO.Directory]::GetFiles($dir,$name)){if(-not $result.Contains($f)){$result.Add($f)}}
+    }catch{}
+    return $result.ToArray()
+}
+
 function Save-MapFile {
     param([Parameter(Mandatory = $true)]$State,[Parameter(Mandatory = $true)][string]$Path)
     $fullPath = Resolve-LocalFilePath -Path $Path
@@ -1694,37 +1897,89 @@ function Save-MapFile {
     if (-not [IO.Directory]::Exists($directory)) { [void][IO.Directory]::CreateDirectory($directory) }
     $State.UpdatedUtc = [DateTime]::UtcNow.ToString('o')
     $json = $State | ConvertTo-Json -Depth 16
-    $temporary = "$fullPath.tmp"
+    $temporary = "$fullPath.tmp.$PID.$([Guid]::NewGuid().ToString('N'))"
     $encoding = [System.Text.UTF8Encoding]::new($false)
+    [bool]$mainSaved=$false
     try {
         [IO.File]::WriteAllText($temporary, $json, $encoding)
         if ([IO.File]::Exists($fullPath)) {
-            try {
-                # Same-directory File.Replace gives a true replace-existing operation on NTFS,
-                # unlike Move-Item -Force in Windows PowerShell 5.1 which may throw if the
-                # destination already exists.
-                [IO.File]::Replace($temporary, $fullPath, $null)
-            }
-            catch {
-                # Fallback for filesystems/providers where File.Replace is unavailable.
-                # Copy with overwrite preserves the existing map until the new temp file has
-                # been completely written; then the temp file is removed.
-                [IO.File]::Copy($temporary, $fullPath, $true)
-                [IO.File]::Delete($temporary)
+            for([int]$attempt=0;$attempt -lt 5 -and -not $mainSaved;$attempt++){
+                try {
+                    [IO.File]::Replace($temporary, $fullPath, $null)
+                    $mainSaved=$true
+                }
+                catch {
+                    try {
+                        [IO.File]::Copy($temporary, $fullPath, $true)
+                        [IO.File]::Delete($temporary)
+                        $mainSaved=$true
+                    }
+                    catch {
+                        if($attempt -lt 4){Start-Sleep -Milliseconds (75*($attempt+1))}
+                    }
+                }
             }
         }
         else {
-            [IO.File]::Move($temporary, $fullPath)
+            try{[IO.File]::Move($temporary, $fullPath);$mainSaved=$true}catch{}
+        }
+
+        if(-not $mainSaved){
+            # A mapped/open primary map must never abort a disk scan. Preserve the newest
+            # checkpoint beside it and let Load-MapFile choose the newest valid state.
+            [string]$checkpoint=$fullPath+'.checkpoint'
+            [bool]$checkpointSaved=$false
+            if([IO.File]::Exists($checkpoint)){
+                try{[IO.File]::Replace($temporary,$checkpoint,$null);$checkpointSaved=$true}catch{
+                    try{[IO.File]::Copy($temporary,$checkpoint,$true);[IO.File]::Delete($temporary);$checkpointSaved=$true}catch{}
+                }
+            }else{
+                try{[IO.File]::Move($temporary,$checkpoint);$checkpointSaved=$true}catch{}
+            }
+            if(-not $checkpointSaved){
+                [string]$unique=$fullPath+'.checkpoint.'+[DateTime]::UtcNow.Ticks.ToString()
+                [IO.File]::Move($temporary,$unique)
+                $checkpointSaved=$true
+            }
+            if(-not $script:MapCheckpointWarningShown){
+                Write-Warning "Primary map file is temporarily locked/mapped. Recovery state is being preserved in a checkpoint sidecar and scanning will continue: $fullPath"
+                $script:MapCheckpointWarningShown=$true
+            }
+        }else{
+            # Once the primary is writable again it is authoritative; stale sidecars can go.
+            foreach($cp in @(Get-MapCheckpointPaths -FullPath $fullPath | Where-Object {$_ -ne $fullPath})){
+                try{[IO.File]::Delete($cp)}catch{}
+            }
+            $script:MapCheckpointWarningShown=$false
         }
     }
-    finally { if ([IO.File]::Exists($temporary)) { [IO.File]::Delete($temporary) } }
+    finally { if ([IO.File]::Exists($temporary)) { try{[IO.File]::Delete($temporary)}catch{} } }
 }
 
 function Load-MapFile {
     param([Parameter(Mandatory = $true)][string]$Path)
     $fullPath = Resolve-LocalFilePath -Path $Path
-    if (-not (Test-Path -LiteralPath $fullPath)) { throw "Map file not found: $Path" }
-    return Get-Content -LiteralPath $fullPath -Raw | ConvertFrom-Json
+    $best=$null
+    [DateTime]$bestTime=[DateTime]::MinValue
+    foreach($candidate in @(Get-MapCheckpointPaths -FullPath $fullPath)){
+        try{
+            $text=[IO.File]::ReadAllText($candidate,[Text.Encoding]::UTF8)
+            $obj=$text|ConvertFrom-Json
+            [DateTime]$stamp=[IO.File]::GetLastWriteTimeUtc($candidate)
+            if($null -ne $obj.PSObject.Properties['UpdatedUtc'] -and -not [string]::IsNullOrWhiteSpace([string]$obj.UpdatedUtc)){
+                [DateTime]$parsed=[DateTime]::MinValue
+                if([DateTime]::TryParse([string]$obj.UpdatedUtc,[ref]$parsed)){$stamp=$parsed.ToUniversalTime()}
+            }
+            if($null -eq $best -or $stamp -gt $bestTime){$best=$obj;$bestTime=$stamp}
+        }catch{}
+    }
+    if($null -eq $best){throw "Map file not found or no valid map/checkpoint could be read: $Path"}
+    return $best
+}
+
+function Get-RawReadClassification {
+    param([Parameter(Mandatory=$true)][string]$NativeStatus)
+    return [pscustomobject]@{Status=$NativeStatus;IsBad=($NativeStatus -ne 'Good')}
 }
 
 function Test-RawBlock {
@@ -1734,7 +1989,6 @@ function Test-RawBlock {
         [Parameter(Mandatory = $true)][int]$Length,
         [Parameter(Mandatory = $true)][int]$Timeout,
         [Parameter(Mandatory = $true)][int]$CancelWait,
-        [Parameter(Mandatory = $true)][int]$SlowThreshold,
         [Parameter(Mandatory = $true)][int64]$DiskSize,
         [Parameter(Mandatory = $true)][int]$SectorSize
     )
@@ -1745,9 +1999,9 @@ function Test-RawBlock {
     $actualLength = Align-Down -Value $actualLength -Alignment $SectorSize
     if ($actualLength -lt $SectorSize) { return $null }
     $native = $Session.ReadAt($alignedOffset, [int]$actualLength, $Timeout, $CancelWait)
-    $status = [string]$native.Status
-    $isBad = $status -ne 'Good'
-    if ($status -eq 'Good' -and $native.DurationMs -ge $SlowThreshold) { $status = 'Slow'; $isBad = $true }
+    $classification=Get-RawReadClassification -NativeStatus ([string]$native.Status)
+    [string]$status=[string]$classification.Status
+    [bool]$isBad=[bool]$classification.IsBad
     return [pscustomobject]@{
         OffsetBytes=[int64]$native.OffsetBytes; LengthBytes=[int64]$actualLength; Status=$status;
         DurationMs=[int64]$native.DurationMs; Win32Error=[int]$native.Win32Error;
@@ -1792,8 +2046,7 @@ function Wait-DiskReadyAfterFatal {
     param(
         [Parameter(Mandatory = $true)]$Session,[Parameter(Mandatory = $true)]$State,
         [Parameter(Mandatory = $true)][int64]$AvoidOffset,[Parameter(Mandatory = $true)][int]$Length,
-        [Parameter(Mandatory = $true)][int]$Timeout,[Parameter(Mandatory = $true)][int]$CancelWait,
-        [Parameter(Mandatory = $true)][int]$SlowThreshold,[Parameter(Mandatory = $true)][int64]$DiskSize,
+        [Parameter(Mandatory = $true)][int]$Timeout,[Parameter(Mandatory = $true)][int]$CancelWait,[Parameter(Mandatory = $true)][int64]$DiskSize,
         [Parameter(Mandatory = $true)][int]$SectorSize
     )
     if(-not $script:NeedsRecovery){ return }
@@ -1815,7 +2068,7 @@ function Wait-DiskReadyAfterFatal {
         [int]$quiet=[Math]::Min([int]4000,[int](500*[Math]::Pow(2,[Math]::Min(3,$attempt-1))))
         Start-Sleep -Milliseconds $quiet
         [int64]$anchor=[int64]$anchors[($attempt-1)%$anchors.Count]
-        $ready=Test-RawBlock -Session $Session -Offset $anchor -Length $Length -Timeout $readyTimeout -CancelWait $readyCancel -SlowThreshold $SlowThreshold -DiskSize $DiskSize -SectorSize $SectorSize
+        $ready=Test-RawBlock -Session $Session -Offset $anchor -Length $Length -Timeout $readyTimeout -CancelWait $readyCancel -DiskSize $DiskSize -SectorSize $SectorSize
         if($null -ne $ready -and -not $ready.IsBad){
             if($null -ne $script:EtaRunWatch){$script:EtaLastOutputSeconds=$script:EtaRunWatch.Elapsed.TotalSeconds}
             Write-Host (("O  {0}  recovery anchor ready after fatal | {1}" -f (Format-Bytes $anchor),(Get-ScanProgressText))) -ForegroundColor DarkGreen
@@ -1835,7 +2088,7 @@ function Invoke-GoodProbe {
         [Parameter(Mandatory = $true)]$Session,[Parameter(Mandatory = $true)]$State,
         [Parameter(Mandatory = $true)]$Cache,[Parameter(Mandatory = $true)][int64]$Offset,
         [Parameter(Mandatory = $true)][int]$Length,[Parameter(Mandatory = $true)][int]$Timeout,
-        [Parameter(Mandatory = $true)][int]$CancelWait,[Parameter(Mandatory = $true)][int]$SlowThreshold,[Parameter(Mandatory = $true)][int64]$DiskSize,
+        [Parameter(Mandatory = $true)][int]$CancelWait,[Parameter(Mandatory = $true)][int64]$DiskSize,
         [Parameter(Mandatory = $true)][int]$SectorSize,[string]$Reason='Discovery'
     )
     $offset = Align-Down -Value $Offset -Alignment $SectorSize
@@ -1846,17 +2099,26 @@ function Invoke-GoodProbe {
         [string]$cachedMessage = ''
         [bool]$cachedRecovered = $true
         [string]$cachedReason = ''
+        [int64]$cachedCycleMs = if($null -ne $r.PSObject.Properties['CycleMs']){[int64]$r.CycleMs}else{[int64]$r.DurationMs}
         if ($null -ne $r.PSObject.Properties['Win32Error']) { $cachedWin32 = [int]$r.Win32Error }
         if ($null -ne $r.PSObject.Properties['Message']) { $cachedMessage = [string]$r.Message }
         if ($null -ne $r.PSObject.Properties['SessionRecovered']) { $cachedRecovered = [bool]$r.SessionRecovered }
         if ($null -ne $r.PSObject.Properties['Reason']) { $cachedReason = [string]$r.Reason }
-        return [pscustomobject]@{OffsetBytes=[int64]$r.OffsetBytes;LengthBytes=[int64]$r.LengthBytes;Status=[string]$r.Status;DurationMs=[int64]$r.DurationMs;Win32Error=$cachedWin32;Message=$cachedMessage;IsBad=([string]$r.Class -eq 'BAD');SessionRecovered=$cachedRecovered;Reason=$cachedReason}
+        return [pscustomobject]@{OffsetBytes=[int64]$r.OffsetBytes;LengthBytes=[int64]$r.LengthBytes;Status=[string]$r.Status;DurationMs=[int64]$r.DurationMs;CycleMs=$cachedCycleMs;Win32Error=$cachedWin32;Message=$cachedMessage;IsBad=([string]$r.Class -eq 'BAD');SessionRecovered=$cachedRecovered;Reason=$cachedReason}
+    }
+    if($script:TimeoutProfile -eq 'Auto' -and $null -ne $script:AutoTimeoutRuntime){
+        $Timeout=[int]$script:TimeoutMs
+        $CancelWait=[int]$script:CancelWaitMs
     }
     if($script:NeedsRecovery){
-        Wait-DiskReadyAfterFatal -Session $Session -State $State -AvoidOffset $offset -Length $Length -Timeout $Timeout -CancelWait $CancelWait -SlowThreshold $SlowThreshold -DiskSize $DiskSize -SectorSize $SectorSize
+        Wait-DiskReadyAfterFatal -Session $Session -State $State -AvoidOffset $offset -Length $Length -Timeout $Timeout -CancelWait $CancelWait -DiskSize $DiskSize -SectorSize $SectorSize
     }
-    $probe = Test-RawBlock -Session $Session -Offset $offset -Length $Length -Timeout $Timeout -CancelWait $CancelWait -SlowThreshold $SlowThreshold -DiskSize $DiskSize -SectorSize $SectorSize
-    if ($null -eq $probe) { return $null }
+
+    # CycleMs is the user-visible wait for one AdaptiveDisk probe cycle: start the read,
+    # process its result, and record it so the next point can begin.
+    $cycleWatch=[Diagnostics.Stopwatch]::StartNew()
+    $probe = Test-RawBlock -Session $Session -Offset $offset -Length $Length -Timeout $Timeout -CancelWait $CancelWait -DiskSize $DiskSize -SectorSize $SectorSize
+    if ($null -eq $probe) { $cycleWatch.Stop(); return $null }
     if($probe.Status -eq 'FatalTimeout'){
         $script:NeedsRecovery=$true
         $script:LastFatalOffset=[int64]$probe.OffsetBytes
@@ -1865,16 +2127,22 @@ function Invoke-GoodProbe {
     if ($probe.IsBad) {
         $State.Statistics.BadSamples = [int64]$State.Statistics.BadSamples + 1
         switch ($probe.Status) {
-            'Slow' { $State.Statistics.SlowSamples++ }
             'Timeout' { $State.Statistics.TimeoutSamples++ }
             'FatalTimeout' { $State.Statistics.TimeoutSamples++; $State.Statistics.FatalTimeoutSamples++ }
             default { $State.Statistics.ErrorSamples++ }
         }
         Add-Evidence -State $State -Probe $probe
-    } else { $State.Statistics.GoodSamples = [int64]$State.Statistics.GoodSamples + 1 }
-    $rec=[pscustomobject]@{OffsetBytes=[int64]$probe.OffsetBytes;LengthBytes=[int64]$probe.LengthBytes;Class=$(if($probe.IsBad){'BAD'}else{'GOOD'});Status=[string]$probe.Status;DurationMs=[int64]$probe.DurationMs;Win32Error=[int]$probe.Win32Error;Message=[string]$probe.Message;SessionRecovered=[bool]$probe.SessionRecovered;Reason=$Reason}
+    } else {
+        $State.Statistics.GoodSamples = [int64]$State.Statistics.GoodSamples + 1
+    }
+    $rec=[pscustomobject]@{OffsetBytes=[int64]$probe.OffsetBytes;LengthBytes=[int64]$probe.LengthBytes;Class=$(if($probe.IsBad){'BAD'}else{'GOOD'});Status=[string]$probe.Status;DurationMs=[int64]$probe.DurationMs;CycleMs=[int64]0;Win32Error=[int]$probe.Win32Error;Message=[string]$probe.Message;SessionRecovered=[bool]$probe.SessionRecovered;Reason=$Reason}
     $State.Probes=@($State.Probes)+$rec
     $Cache[$key]=$rec
+    $cycleWatch.Stop()
+    [int64]$cycleMs=[Math]::Max([int64]1,[int64]$cycleWatch.ElapsedMilliseconds)
+    $rec.CycleMs=$cycleMs
+    $probe | Add-Member -NotePropertyName CycleMs -NotePropertyValue $cycleMs -Force
+    if(-not $probe.IsBad){[void](Update-AutoTimeoutBenchmark -State $State -CycleMs $cycleMs -Reason $Reason)}
     if ($probe.Status -eq 'FatalTimeout' -and -not $probe.SessionRecovered) {
         throw "Raw disk handle could not recover after timeout at $offset"
     }
@@ -1994,7 +2262,7 @@ function Get-NearestProbe {
 function Refine-Transition {
     param(
         $Session,$State,$Cache,[int64]$GoodOffset,[int64]$BadOffset,[int64]$BoundaryBytes,
-        [int]$SampleBytes,[int]$Timeout,[int]$CancelWait,[int]$SlowThreshold,[int64]$DiskSize,[int]$SectorSize
+        [int]$SampleBytes,[int]$Timeout,[int]$CancelWait,[int64]$DiskSize,[int]$SectorSize
     )
     [int64]$g=$GoodOffset; [int64]$b=$BadOffset
     while([Math]::Abs($b-$g) -gt $BoundaryBytes){
@@ -2005,7 +2273,7 @@ function Refine-Transition {
             $b=$mid
             continue
         }
-        $p=Invoke-GoodProbe -Session $Session -State $State -Cache $Cache -Offset $mid -Length $SampleBytes -Timeout $Timeout -CancelWait $CancelWait -SlowThreshold $SlowThreshold -DiskSize $DiskSize -SectorSize $SectorSize -Reason 'Boundary'
+        $p=Invoke-GoodProbe -Session $Session -State $State -Cache $Cache -Offset $mid -Length $SampleBytes -Timeout $Timeout -CancelWait $CancelWait -DiskSize $DiskSize -SectorSize $SectorSize -Reason 'Boundary'
         if($p.IsBad){
             $b=[int64]$p.OffsetBytes
             $State.BadRanges=@(Merge-Ranges -Ranges (@($State.BadRanges)+[pscustomobject]@{StartBytes=[int64]$p.OffsetBytes;EndBytesExclusive=[Math]::Min([int64]$DiskSize,[int64]([int64]$p.OffsetBytes+[int64]$SampleBytes))}))
@@ -2017,7 +2285,7 @@ function Refine-Transition {
 function Find-GoodOutsideBad {
     param(
         $Session,$State,$Cache,[int64]$OriginBad,[ValidateSet('Left','Right')]$Direction,
-        [int64]$BoundaryBytes,[int]$SampleBytes,[int]$Timeout,[int]$CancelWait,[int]$SlowThreshold,
+        [int64]$BoundaryBytes,[int]$SampleBytes,[int]$Timeout,[int]$CancelWait,
         [int64]$DiskSize,[int]$SectorSize
     )
     [int64]$lastBad=$OriginBad
@@ -2041,7 +2309,7 @@ function Find-GoodOutsideBad {
         if(Test-InRanges -Offset $candidate -Ranges $State.BadRanges){
             $lastBad=$candidate
         } else {
-            $p=Invoke-GoodProbe -Session $Session -State $State -Cache $Cache -Offset $candidate -Length $SampleBytes -Timeout $Timeout -CancelWait $CancelWait -SlowThreshold $SlowThreshold -DiskSize $DiskSize -SectorSize $SectorSize -Reason ('BadEscape'+$Direction)
+            $p=Invoke-GoodProbe -Session $Session -State $State -Cache $Cache -Offset $candidate -Length $SampleBytes -Timeout $Timeout -CancelWait $CancelWait -DiskSize $DiskSize -SectorSize $SectorSize -Reason ('BadEscape'+$Direction)
             if(-not $p.IsBad){ return [pscustomobject]@{Good=[int64]$p.OffsetBytes;Bad=$lastBad;AtEdge=$false} }
             [int64]$newBad=[int64]$p.OffsetBytes
             [int64]$s=[Math]::Min([int64]$lastBad,[int64]$newBad)
@@ -2049,7 +2317,7 @@ function Find-GoodOutsideBad {
             $State.BadRanges=@(Merge-Ranges -Ranges (@($State.BadRanges)+[pscustomobject]@{StartBytes=$s;EndBytesExclusive=$e}))
             $lastBad=$newBad
             if($null -ne $script:EtaRunWatch){$script:EtaLastOutputSeconds=$script:EtaRunWatch.Elapsed.TotalSeconds}
-            Write-Host (("X  {0}  {1}  {2} ms  escaping {3} | {4}" -f (Format-Bytes $newBad),$p.Status,$p.DurationMs,$Direction,(Get-ScanProgressText))) -ForegroundColor DarkRed
+            Write-Host (("X  {0}  {1}  {2} ms  escaping {3} | {4}" -f (Format-Bytes $newBad),$p.Status,$(if($null -ne $p.PSObject.Properties['CycleMs']){$p.CycleMs}else{$p.DurationMs}),$Direction,(Get-ScanProgressText))) -ForegroundColor DarkRed
         }
 
         if(($Direction -eq 'Left' -and $candidate -eq 0) -or ($Direction -eq 'Right' -and $candidate -eq $lastValid)){
@@ -2060,7 +2328,7 @@ function Find-GoodOutsideBad {
 }
 
 function Resolve-BadIsland {
-    param($Session,$State,$Cache,[int64]$BadOffset,[int64]$BoundaryBytes,[int]$SampleBytes,[int]$Timeout,[int]$CancelWait,[int]$SlowThreshold,[int64]$DiskSize,[int]$SectorSize)
+    param($Session,$State,$Cache,[int64]$BadOffset,[int64]$BoundaryBytes,[int]$SampleBytes,[int]$Timeout,[int]$CancelWait,[int64]$DiskSize,[int]$SectorSize)
 
     $State.BadRanges=@(Merge-Ranges -Ranges (@($State.BadRanges)+[pscustomobject]@{StartBytes=$BadOffset;EndBytesExclusive=[Math]::Min([int64]$DiskSize,[int64]($BadOffset+[int64]$SampleBytes))}))
 
@@ -2072,22 +2340,22 @@ function Resolve-BadIsland {
     if($null -ne $knownLeft){
         $left=[pscustomobject]@{Good=[int64]$knownLeft.OffsetBytes;Bad=$BadOffset;AtEdge=$false}
     } else {
-        $left=Find-GoodOutsideBad -Session $Session -State $State -Cache $Cache -OriginBad $BadOffset -Direction Left -BoundaryBytes $BoundaryBytes -SampleBytes $SampleBytes -Timeout $Timeout -CancelWait $CancelWait -SlowThreshold $SlowThreshold -DiskSize $DiskSize -SectorSize $SectorSize
+        $left=Find-GoodOutsideBad -Session $Session -State $State -Cache $Cache -OriginBad $BadOffset -Direction Left -BoundaryBytes $BoundaryBytes -SampleBytes $SampleBytes -Timeout $Timeout -CancelWait $CancelWait -DiskSize $DiskSize -SectorSize $SectorSize
     }
     if($null -ne $knownRight){
         $right=[pscustomobject]@{Good=[int64]$knownRight.OffsetBytes;Bad=$BadOffset;AtEdge=$false}
     } else {
-        $right=Find-GoodOutsideBad -Session $Session -State $State -Cache $Cache -OriginBad $BadOffset -Direction Right -BoundaryBytes $BoundaryBytes -SampleBytes $SampleBytes -Timeout $Timeout -CancelWait $CancelWait -SlowThreshold $SlowThreshold -DiskSize $DiskSize -SectorSize $SectorSize
+        $right=Find-GoodOutsideBad -Session $Session -State $State -Cache $Cache -OriginBad $BadOffset -Direction Right -BoundaryBytes $BoundaryBytes -SampleBytes $SampleBytes -Timeout $Timeout -CancelWait $CancelWait -DiskSize $DiskSize -SectorSize $SectorSize
     }
 
     [int64]$badStart=0
     [int64]$badEnd=$DiskSize
     if($null -ne $left.Good){
-        $t=Refine-Transition -Session $Session -State $State -Cache $Cache -GoodOffset ([int64]$left.Good) -BadOffset ([int64]$left.Bad) -BoundaryBytes $BoundaryBytes -SampleBytes $SampleBytes -Timeout $Timeout -CancelWait $CancelWait -SlowThreshold $SlowThreshold -DiskSize $DiskSize -SectorSize $SectorSize
+        $t=Refine-Transition -Session $Session -State $State -Cache $Cache -GoodOffset ([int64]$left.Good) -BadOffset ([int64]$left.Bad) -BoundaryBytes $BoundaryBytes -SampleBytes $SampleBytes -Timeout $Timeout -CancelWait $CancelWait -DiskSize $DiskSize -SectorSize $SectorSize
         $badStart=[Math]::Min([int64]$t.BadOffset,[int64]([int64]$t.GoodOffset+[int64]$SampleBytes))
     }
     if($null -ne $right.Good){
-        $t=Refine-Transition -Session $Session -State $State -Cache $Cache -GoodOffset ([int64]$right.Good) -BadOffset ([int64]$right.Bad) -BoundaryBytes $BoundaryBytes -SampleBytes $SampleBytes -Timeout $Timeout -CancelWait $CancelWait -SlowThreshold $SlowThreshold -DiskSize $DiskSize -SectorSize $SectorSize
+        $t=Refine-Transition -Session $Session -State $State -Cache $Cache -GoodOffset ([int64]$right.Good) -BadOffset ([int64]$right.Bad) -BoundaryBytes $BoundaryBytes -SampleBytes $SampleBytes -Timeout $Timeout -CancelWait $CancelWait -DiskSize $DiskSize -SectorSize $SectorSize
         $badEnd=[Math]::Max([int64]([int64]$t.BadOffset+[int64]$SampleBytes),[int64]$t.GoodOffset)
     }
     if($badEnd -le $badStart){$badEnd=[Math]::Min([int64]$DiskSize,[int64]($badStart+[int64]$SampleBytes))}
@@ -2141,6 +2409,182 @@ function Get-AsciiMap {
     return -join $chars
 }
 
+
+function Get-TimeoutSpeedProfile {
+    param([ValidateSet('VeryFast','Fast','Normal','Slow','VerySlow')][string]$Name='Normal')
+    switch($Name){
+        'VeryFast' { return [pscustomobject]@{Name='VeryFast';Label='Very Fast';TimeoutMs=500;CancelWaitMs=500;Description='most aggressive'} }
+        'Fast'     { return [pscustomobject]@{Name='Fast';Label='Fast';TimeoutMs=750;CancelWaitMs=750;Description='original quick'} }
+        'Normal'   { return [pscustomobject]@{Name='Normal';Label='Normal';TimeoutMs=2000;CancelWaitMs=1500;Description='default'} }
+        'Slow'     { return [pscustomobject]@{Name='Slow';Label='Slow';TimeoutMs=5000;CancelWaitMs=3000;Description='tolerant'} }
+        'VerySlow' { return [pscustomobject]@{Name='VerySlow';Label='Very Slow';TimeoutMs=10000;CancelWaitMs=5000;Description='most tolerant'} }
+    }
+}
+
+function Set-TimeoutSpeedProfile {
+    param([ValidateSet('VeryFast','Fast','Normal','Slow','VerySlow')][string]$Name)
+    $p=Get-TimeoutSpeedProfile -Name $Name
+    $script:TimeoutProfile=[string]$p.Name
+    $script:TimeoutMs=[int]$p.TimeoutMs
+    $script:CancelWaitMs=[int]$p.CancelWaitMs
+    $script:AutoTimeoutCalibration=$null
+    $script:AutoTimeoutRuntime=$null
+    $script:AutoTimeoutTimer=$null
+    return $p
+}
+
+function Start-AutoTimeoutBenchmark {
+    [int]$bootstrapTimeout=10000
+    $cal=[pscustomobject]@{
+        Mode='Inline3MinuteCycleV1';Locked=$false;BootstrapTimeoutMs=$bootstrapTimeout;
+        BenchmarkSeconds=180;SuccessfulSamples=0;MaxGoodCycleMs=[double]0;
+        MarginPercent=50;MinimumTimeoutMs=500;TimeoutMs=$bootstrapTimeout;
+        LockedUtc=$null
+    }
+    $script:TimeoutProfile='Auto'
+    $script:TimeoutMs=$bootstrapTimeout
+    $script:AutoTimeoutCalibration=$cal
+    $script:AutoTimeoutRuntime=$cal
+    $script:AutoTimeoutTimer=$null
+    return $cal
+}
+
+function Get-AutoTimeoutDerivedValues {
+    param([Parameter(Mandatory=$true)][double]$MaxGoodCycleMs)
+    if($MaxGoodCycleMs -le 0){throw 'Auto timeout requires a positive successful GOOD probe-cycle duration.'}
+    [int]$derived=[Math]::Max(500,[int][Math]::Ceiling($MaxGoodCycleMs*1.50))
+    return [pscustomobject]@{MaxGoodCycleMs=$MaxGoodCycleMs;TimeoutMs=$derived}
+}
+
+function Update-AutoTimeoutBenchmark {
+    param(
+        [Parameter(Mandatory=$true)]$State,
+        [Parameter(Mandatory=$true)][int64]$CycleMs,
+        [Parameter(Mandatory=$true)][string]$Reason
+    )
+    if($script:TimeoutProfile -ne 'Auto' -or $null -eq $script:AutoTimeoutRuntime){return $false}
+    $cal=$script:AutoTimeoutRuntime
+    if($null -eq $cal.PSObject.Properties['Mode'] -or [string]$cal.Mode -ne 'Inline3MinuteCycleV1'){return $false}
+    if($null -ne $cal.PSObject.Properties['Locked'] -and [bool]$cal.Locked){return $false}
+    if($Reason -notmatch '^DiscoveryDepth\d+$'){return $false}
+
+    if($null -eq $script:AutoTimeoutTimer){
+        $script:AutoTimeoutTimer=[Diagnostics.Stopwatch]::StartNew()
+    }
+
+    [int]$count=if($null -ne $cal.PSObject.Properties['SuccessfulSamples']){[int]$cal.SuccessfulSamples}else{0}
+    [double]$maxGood=if($null -ne $cal.PSObject.Properties['MaxGoodCycleMs']){[double]$cal.MaxGoodCycleMs}else{0}
+    $count++
+    if([double]$CycleMs -gt $maxGood){$maxGood=[double]$CycleMs}
+    $cal.SuccessfulSamples=$count
+    $cal.MaxGoodCycleMs=$maxGood
+    if($null -ne $State.PSObject.Properties['Parameters'] -and $null -ne $State.Parameters){
+        $State.Parameters.AutoCalibration=$cal
+    }
+
+    [int]$benchmarkSeconds=if($null -ne $cal.PSObject.Properties['BenchmarkSeconds']){[int]$cal.BenchmarkSeconds}else{180}
+    if($script:AutoTimeoutTimer.Elapsed.TotalSeconds -lt $benchmarkSeconds){return $false}
+
+    $derived=Get-AutoTimeoutDerivedValues -MaxGoodCycleMs $maxGood
+    $cal.Locked=$true
+    $cal.TimeoutMs=[int]$derived.TimeoutMs
+    $cal.LockedUtc=[DateTime]::UtcNow.ToString('o')
+    $script:TimeoutMs=[int]$derived.TimeoutMs
+    $script:AutoTimeoutCalibration=$cal
+    $script:AutoTimeoutRuntime=$cal
+    if($null -ne $State.PSObject.Properties['Parameters'] -and $null -ne $State.Parameters){
+        $State.Parameters.TimeoutProfile='Auto'
+        $State.Parameters.TimeoutMs=[int]$derived.TimeoutMs
+        $State.Parameters.AutoCalibration=$cal
+    }
+    Write-Host ("Auto timeout: {0} ms" -f $derived.TimeoutMs) -ForegroundColor Cyan
+    return $true
+}
+
+function Get-MapTimeoutProfileName {
+    param([Parameter(Mandatory=$true)]$State)
+    if($null -ne $State.PSObject.Properties['Parameters'] -and $null -ne $State.Parameters){
+        if($null -ne $State.Parameters.PSObject.Properties['TimeoutProfile'] -and -not [string]::IsNullOrWhiteSpace([string]$State.Parameters.TimeoutProfile)){
+            return [string]$State.Parameters.TimeoutProfile
+        }
+        [int]$tm=if($null -ne $State.Parameters.PSObject.Properties['TimeoutMs']){[int]$State.Parameters.TimeoutMs}else{0}
+        [int]$cm=if($null -ne $State.Parameters.PSObject.Properties['CancelWaitMs']){[int]$State.Parameters.CancelWaitMs}else{0}
+        foreach($name in @('VeryFast','Fast','Normal','Slow','VerySlow')){
+            $p=Get-TimeoutSpeedProfile -Name $name
+            if($tm -eq [int]$p.TimeoutMs -and $cm -eq [int]$p.CancelWaitMs){return $name}
+        }
+    }
+    return 'Custom'
+}
+
+function Test-LegacyAutoMap {
+    param([Parameter(Mandatory=$true)]$State)
+    if($null -eq $State.PSObject.Properties['Parameters'] -or $null -eq $State.Parameters){return $false}
+    [string]$name=Get-MapTimeoutProfileName -State $State
+    if($name -ne 'Auto'){return $false}
+    if($null -eq $State.Parameters.PSObject.Properties['AutoCalibration'] -or $null -eq $State.Parameters.AutoCalibration){return $true}
+    $cal=$State.Parameters.AutoCalibration
+    if($null -eq $cal.PSObject.Properties['Mode'] -or [string]$cal.Mode -ne 'Inline3MinuteCycleV1'){return $true}
+    return $false
+}
+
+function Use-MapTimeoutSettings {
+    param([Parameter(Mandatory=$true)]$State)
+    if($null -eq $State.PSObject.Properties['Parameters'] -or $null -eq $State.Parameters){return 'Custom'}
+    if(Test-LegacyAutoMap -State $State){throw 'Legacy Auto map is incompatible with the current timeout model. Rebuild the disk map.'}
+    if($null -ne $State.Parameters.PSObject.Properties['TimeoutMs']){$script:TimeoutMs=[int]$State.Parameters.TimeoutMs}
+    if($null -ne $State.Parameters.PSObject.Properties['CancelWaitMs']){$script:CancelWaitMs=[int]$State.Parameters.CancelWaitMs}
+    $name=Get-MapTimeoutProfileName -State $State
+    $script:TimeoutProfile=$name
+    $script:AutoTimeoutCalibration=$null
+    $script:AutoTimeoutRuntime=$null
+    $script:AutoTimeoutTimer=$null
+    if($name -eq 'Auto'){
+        $script:AutoTimeoutCalibration=$State.Parameters.AutoCalibration
+        $script:AutoTimeoutRuntime=$State.Parameters.AutoCalibration
+        if($null -ne $State.Parameters.AutoCalibration.PSObject.Properties['Locked'] -and -not [bool]$State.Parameters.AutoCalibration.Locked){
+            $script:TimeoutMs=[int]$State.Parameters.AutoCalibration.BootstrapTimeoutMs
+            $State.Parameters.TimeoutMs=$script:TimeoutMs
+            $script:AutoTimeoutTimer=[Diagnostics.Stopwatch]::StartNew()
+        }
+    }
+    if($null -eq $State.Parameters.PSObject.Properties['TimeoutProfile']){$State.Parameters|Add-Member -NotePropertyName TimeoutProfile -NotePropertyValue $name}else{$State.Parameters.TimeoutProfile=$name}
+    return $name
+}
+
+function Select-TimeoutSpeed {
+    param([ValidateSet('VeryFast','Fast','Normal','Slow','VerySlow')][string]$Default='Normal')
+    Write-Host ''
+    Write-Host 'Timeout Speed:' -ForegroundColor Cyan
+    $manual=@(
+        [pscustomobject]@{Number=1;Name='VeryFast'},
+        [pscustomobject]@{Number=2;Name='Fast'},
+        [pscustomobject]@{Number=3;Name='Normal'},
+        [pscustomobject]@{Number=4;Name='Slow'},
+        [pscustomobject]@{Number=5;Name='VerySlow'}
+    )
+    foreach($row in $manual){
+        $p=Get-TimeoutSpeedProfile -Name $row.Name
+        Write-Host ("[{0}] {1,-9} | {2} ms" -f $row.Number,$p.Label,$p.TimeoutMs)
+    }
+    Write-Host '[A] Auto' -ForegroundColor Green
+    $defNum=switch($Default){'VeryFast'{1};'Fast'{2};'Normal'{3};'Slow'{4};'VerySlow'{5}}
+    $defLabel=(Get-TimeoutSpeedProfile -Name $Default).Label
+    $answer=Read-Host ("Choice [default {0} = {1}]" -f $defNum,$defLabel)
+    if([string]::IsNullOrWhiteSpace($answer)){return (Get-TimeoutSpeedProfile -Name $Default)}
+    if($answer -match '^(?i:a|auto)$'){
+        return [pscustomobject]@{Name='Auto';Label='Auto';IsAuto=$true}
+    }
+    switch($answer){
+        '1'{return (Get-TimeoutSpeedProfile -Name 'VeryFast')}
+        '2'{return (Get-TimeoutSpeedProfile -Name 'Fast')}
+        '3'{return (Get-TimeoutSpeedProfile -Name 'Normal')}
+        '4'{return (Get-TimeoutSpeedProfile -Name 'Slow')}
+        '5'{return (Get-TimeoutSpeedProfile -Name 'VerySlow')}
+        default{throw 'Invalid timeout speed choice.'}
+    }
+}
+
 function Get-ScanEstimateSeconds {
     param(
         [Parameter(Mandatory=$true)][int64]$DiskSize,
@@ -2164,8 +2608,10 @@ function Get-ScanEstimateSeconds {
 
 function Get-ScanAccuracyRows {
     param([int64]$DiskSize,[int64]$SampleBytes,$DiskObject=$null,[int]$CompletedDepth=0)
-    $targets=@(128,64,32,16,8)
-    $names=@('Fast','Balanced','Thorough','Deep','Very Deep')
+    # Choices 1-5 are stable recovery presets. Choice 6 is intentionally coarse and exists only
+    # to exercise the workflow quickly during development/testing; it is not a recovery-quality map.
+    $targets=@(128,64,32,16,8,4096)
+    $names=@('Fast','Balanced','Thorough','Deep','Very Deep','Super Fast')
     $profile=if($null -ne $DiskObject){Get-DiskMediaProfile -DiskObject $DiskObject}else{[pscustomobject]@{Kind='HDD/unknown';SpeedMBps=[double]30;Detected='default'}}
     $rows=[System.Collections.Generic.List[object]]::new()
     for($i=0;$i -lt $targets.Count;$i++){
@@ -2178,7 +2624,8 @@ function Get-ScanAccuracyRows {
         [double]$eta=Get-ScanEstimateSeconds -DiskSize $DiskSize -SampleBytes $SampleBytes -TargetDepth $depth -CompletedDepth $CompletedDepth -SpeedMBps ([double]$profile.SpeedMBps)
         $rows.Add([pscustomobject]@{
             Choice=$i+1;Name=$names[$i];TargetMiB=$targets[$i];Depth=$depth;ActualGap=$actual;
-            SamplePct=$pct;MaxPoints=$points;EstimatedSeconds=$eta;MediaKind=[string]$profile.Kind;SpeedMBps=[double]$profile.SpeedMBps
+            SamplePct=$pct;MaxPoints=$points;EstimatedSeconds=$eta;MediaKind=[string]$profile.Kind;SpeedMBps=[double]$profile.SpeedMBps;
+            TestingOnly=($i -eq 5)
         })
     }
     return $rows.ToArray()
@@ -2193,11 +2640,14 @@ function Select-ScanAccuracy {
         if($rows.Count -gt 0){
             Write-Host ("Clean-disk estimate basis: {0} ~{1:N0} MB/s. BAD/recovery delays add extra time." -f $rows[0].MediaKind,$rows[0].SpeedMBps) -ForegroundColor DarkYellow
         }
-        foreach($r in $rows){
+        foreach($r in @($rows | Where-Object {-not $_.TestingOnly})){
             Write-Host ("[{0}] {1,-10} <= {2,3} MiB | gap {3,10} | ~{4,6:N2}% sampled | clean ETA ~{5}" -f $r.Choice,$r.Name,$r.TargetMiB,(Format-Bytes $r.ActualGap),$r.SamplePct,(Format-ScanDuration $r.EstimatedSeconds))
         }
-        $answer=Read-Host 'Choice [1-5, default 2]'
+        $testRow=@($rows | Where-Object {$_.TestingOnly})[0]
+        Write-Host ("[T] Super Fast (TESTING ONLY) | depth {0} | gap {1} | ~{2:N2}% sampled | clean ETA ~{3}" -f $testRow.Depth,(Format-Bytes $testRow.ActualGap),$testRow.SamplePct,(Format-ScanDuration $testRow.EstimatedSeconds)) -ForegroundColor Yellow
+        $answer=Read-Host 'Choice [1-5, T testing, default 2]'
         if([string]::IsNullOrWhiteSpace($answer)){$RequestedChoice=2}
+        elseif($answer -match '^(?i:t)$'){$RequestedChoice=6}
         else{
             [int]$parsed=0
             if(-not [int]::TryParse($answer,[ref]$parsed) -or $parsed -lt 1 -or $parsed -gt 5){throw 'Invalid accuracy choice.'}
@@ -2209,11 +2659,12 @@ function Select-ScanAccuracy {
 
 function New-GoodMapState {
     param($DiskObject,$Geometry,[int64]$SampleBytes,[int64]$BoundaryBytes)
+    $diskId=Get-DiskIdentityInfo -DiskObject $DiskObject
     return [pscustomobject]@{
-        FormatVersion=4; ToolVersion=$script:ToolVersion; Algorithm='GoodFirstRecoveryGated'; CreatedUtc=[DateTime]::UtcNow.ToString('o'); UpdatedUtc=$null; MapRevision=[int64]1; MapRevisionReason='ScanCreated'; RecoveryGeneration=[int64]1;
-        Completed=$false; CompletedUtc=$null; Disk=[pscustomobject]@{Number=[int]$DiskObject.Number;FriendlyName=[string]$DiskObject.FriendlyName;SerialNumber=[string]$DiskObject.SerialNumber;BusType=[string]$DiskObject.BusType;SizeBytes=[int64]$Geometry.DiskSizeBytes;BytesPerSector=[int]$Geometry.BytesPerSector};
-        Parameters=[pscustomobject]@{SampleBytes=$SampleBytes;StartDepth=$StartDepth;DiscoveryDepth=$DiscoveryDepth;BoundaryBytes=$BoundaryBytes;TimeoutMs=$TimeoutMs;CancelWaitMs=$CancelWaitMs;SlowMs=$SlowMs};
-        Statistics=[pscustomobject]@{SamplesTested=[int64]0;GoodSamples=[int64]0;BadSamples=[int64]0;SlowSamples=[int64]0;TimeoutSamples=[int64]0;FatalTimeoutSamples=[int64]0;ErrorSamples=[int64]0};
+        FormatVersion=4; ToolVersion=$script:ToolVersion; Algorithm='GoodFirstRecoveryGated'; MapPurpose='Recovery'; CreatedUtc=[DateTime]::UtcNow.ToString('o'); UpdatedUtc=$null; MapRevision=[int64]1; MapRevisionReason='ScanCreated'; RecoveryGeneration=[int64]1; DiskIdentity=[string]$diskId.Identity; DiskIdentitySource=[string]$diskId.IdentitySource;
+        Completed=$false; CompletedUtc=$null; Disk=[pscustomobject]@{Number=[int]$DiskObject.Number;FriendlyName=[string]$DiskObject.FriendlyName;SerialNumber=[string]$DiskObject.SerialNumber;UniqueId=[string]$diskId.UniqueId;PnpDeviceId=[string]$diskId.PnpDeviceId;DiskIdentity=[string]$diskId.Identity;DiskIdentitySource=[string]$diskId.IdentitySource;BusType=[string]$DiskObject.BusType;SizeBytes=[int64]$Geometry.DiskSizeBytes;BytesPerSector=[int]$Geometry.BytesPerSector};
+        Parameters=[pscustomobject]@{SampleBytes=$SampleBytes;StartDepth=$StartDepth;DiscoveryDepth=$DiscoveryDepth;BoundaryBytes=$BoundaryBytes;TimeoutProfile=$TimeoutProfile;TimeoutMs=$TimeoutMs;CancelWaitMs=$CancelWaitMs;AutoCalibration=$script:AutoTimeoutCalibration};
+        Statistics=[pscustomobject]@{SamplesTested=[int64]0;GoodSamples=[int64]0;BadSamples=[int64]0;TimeoutSamples=[int64]0;FatalTimeoutSamples=[int64]0;ErrorSamples=[int64]0};
         Progress=[pscustomobject]@{LastCompletedDepth=[int]0;TargetDepth=[int]$DiscoveryDepth};
         Probes=@(); BadRanges=@(); GoodRanges=@(); Evidence=@()
     }
@@ -2230,6 +2681,23 @@ function Invoke-GoodFirstScan {
     }
     if([string]::IsNullOrWhiteSpace($Map)){throw 'Specify a NEW -Map path, for example .\\WD40EFRX-good-map.json'}
     $diskObject=Get-SelectedDisk -Number $Disk
+    Assert-MapPathOffSourceDisk -MapPath $Map -SourceDiskNumber $Disk
+    $mapAlreadyExists=(Test-Path -LiteralPath $Map)
+    if($Restart -or -not $mapAlreadyExists){
+        if($script:ExplicitTimeoutThresholds){$script:TimeoutProfile='Custom';$script:AutoTimeoutCalibration=$null}
+        elseif($TimeoutProfile -eq 'Auto'){[void](Start-AutoTimeoutBenchmark)}
+        elseif($TimeoutProfile -ne 'Custom'){[void](Set-TimeoutSpeedProfile -Name $TimeoutProfile)}
+    }
+    if($Restart -and (Test-Path -LiteralPath $Map)){
+        try{
+            $existingMap=Load-MapFile -Path $Map
+            if($null -ne $existingMap.PSObject.Properties['Disk'] -and -not (Test-MapDiskIdentity -State $existingMap -DiskObject $diskObject)){
+                throw 'Refusing -Restart because the existing map belongs to a different physical disk. Use a new map filename.'
+            }
+        }catch{
+            if($_.Exception.Message -like 'Refusing -Restart*'){throw}
+        }
+    }
     $session=$null
     $state=$null
     try{
@@ -2241,6 +2709,9 @@ function Invoke-GoodFirstScan {
         if(-not $PSBoundParameters.ContainsKey('DiscoveryDepth')){
             $accuracySelection=Select-ScanAccuracy -DiskSize $diskSize -SampleBytes $sample64 -RequestedChoice $Accuracy -DiskObject $diskObject
             $DiscoveryDepth=[int]$accuracySelection.Depth
+            if($accuracySelection.TestingOnly){
+                Write-Host 'WARNING: Super Fast is TESTING ONLY. Its extremely sparse map is not suitable for real recovery decisions.' -ForegroundColor Yellow
+            }
         }
         [int64]$last=Align-Down -Value ($diskSize-$sample64) -Alignment $sector
         [int]$completedDepth=0
@@ -2248,57 +2719,66 @@ function Invoke-GoodFirstScan {
             $state=Load-MapFile -Path $Map
             Ensure-MapWorkflowMetadata -State $state
             if([int]$state.FormatVersion -ne 4 -or [string]$state.Algorithm -ne 'GoodFirstRecoveryGated'){throw 'This map was created by an older scan algorithm. Use a new filename or -Restart.'}
-            if([int]$state.Disk.Number -ne $Disk -or [int64]$state.Disk.SizeBytes -ne $diskSize){throw 'Map belongs to a different disk.'}
-            $state.ToolVersion=$script:ToolVersion
-            Ensure-ProgressState -State $state
-            $cache=New-ProbeCache -State $state
-            [int]$storedCompleted=[int]$state.Progress.LastCompletedDepth
-            if($storedCompleted -gt 0){
-                $completedDepth=$storedCompleted
-            } else {
-                [int]$inferMax=[Math]::Max([int]$DiscoveryDepth,[int]20)
-                $completedDepth=Get-ResolvedDepthFromMap -Cache $cache -BadRanges $state.BadRanges -StartDepth $StartDepth -MaxDepth $inferMax -Last $last -Sector $sector
-                $state.Progress.LastCompletedDepth=$completedDepth
-            }
-            if($DiscoveryDepth -le $completedDepth){
-                $state.Completed=$true
-                if($null -eq $state.CompletedUtc){$state.CompletedUtc=[DateTime]::UtcNow.ToString('o')}
-                $state.Progress.TargetDepth=$completedDepth
+            if(-not (Test-MapDiskIdentity -State $state -DiskObject $diskObject)){throw "Map belongs to a different physical disk (disk identity/serial mismatch). Use that disk's own map or create a new map."}
+            [void](Set-MapDiskIdentity -State $state -DiskObject $diskObject)
+            if(Test-LegacyAutoMap -State $state){
+                [void](Start-AutoTimeoutBenchmark)
+                $state=New-GoodMapState -DiskObject $diskObject -Geometry $geometry -SampleBytes $sample64 -BoundaryBytes $boundary
+                Ensure-ProgressState -State $state
+                if($null -ne $accuracySelection -and [bool]$accuracySelection.TestingOnly){$state.MapPurpose='TestingOnly'}else{$state.MapPurpose='Recovery'}
+                $state.Progress.TargetDepth=$DiscoveryDepth
+                $cache=New-ProbeCache -State $state
+                $completedDepth=0
                 Save-MapFile -State $state -Path $Map
-                Write-Host ("Map already complete through depth {0} (nominal gap {1}). Choose a deeper accuracy to continue." -f $completedDepth,(Format-Bytes ([int64]($diskSize/[Math]::Pow(2,$completedDepth)))) ) -ForegroundColor Green
-                Show-GoodReport
-                return
+                Write-Host 'Old Auto map discarded. Starting a new map.' -ForegroundColor Yellow
+            }else{
+                [void](Use-MapTimeoutSettings -State $state)
+                $state.ToolVersion=$script:ToolVersion
+                Ensure-ProgressState -State $state
+                if($null -ne $accuracySelection){
+                    if(-not [bool]$accuracySelection.TestingOnly){$state.MapPurpose='Recovery'}
+                    elseif((Get-MapPurpose -State $state) -ne 'Recovery'){$state.MapPurpose='TestingOnly'}
+                }
+                $cache=New-ProbeCache -State $state
+                [int]$storedCompleted=[int]$state.Progress.LastCompletedDepth
+                if($storedCompleted -gt 0){
+                    $completedDepth=$storedCompleted
+                } else {
+                    [int]$inferMax=[Math]::Max([int]$DiscoveryDepth,[int]20)
+                    $completedDepth=Get-ResolvedDepthFromMap -Cache $cache -BadRanges $state.BadRanges -StartDepth $StartDepth -MaxDepth $inferMax -Last $last -Sector $sector
+                    $state.Progress.LastCompletedDepth=$completedDepth
+                }
+                if($DiscoveryDepth -le $completedDepth){
+                    $state.Completed=$true
+                    if($null -eq $state.CompletedUtc){$state.CompletedUtc=[DateTime]::UtcNow.ToString('o')}
+                    $state.Progress.TargetDepth=$completedDepth
+                    Save-MapFile -State $state -Path $Map
+                    Write-Host ("Map already complete through depth {0} (nominal gap {1}). Choose a deeper accuracy to continue." -f $completedDepth,(Format-Bytes ([int64]($diskSize/[Math]::Pow(2,$completedDepth)))) ) -ForegroundColor Green
+                    Show-GoodReport
+                    return
+                }
+                Write-Host ("Resuming map: completed depth {0}; target depth {1}. Starting directly at depth {2}/{1}." -f $completedDepth,$DiscoveryDepth,([int]($completedDepth+1))) -ForegroundColor Cyan
+                $state.Completed=$false
+                $state.CompletedUtc=$null
+                $state.GoodRanges=@()
+                $state.Progress.TargetDepth=$DiscoveryDepth
+                if($null -ne $state.Parameters -and $null -ne $state.Parameters.PSObject.Properties['DiscoveryDepth']){$state.Parameters.DiscoveryDepth=$DiscoveryDepth}
+                Save-MapFile -State $state -Path $Map
             }
-            Write-Host ("Resuming map: completed depth {0}; target depth {1}. Starting directly at depth {2}/{1}." -f $completedDepth,$DiscoveryDepth,([int]($completedDepth+1))) -ForegroundColor Cyan
-            $state.Completed=$false
-            $state.CompletedUtc=$null
-            $state.GoodRanges=@()
-            $state.Progress.TargetDepth=$DiscoveryDepth
-            if($null -ne $state.Parameters -and $null -ne $state.Parameters.PSObject.Properties['DiscoveryDepth']){$state.Parameters.DiscoveryDepth=$DiscoveryDepth}
-            Save-MapFile -State $state -Path $Map
         } else {
             $state=New-GoodMapState -DiskObject $diskObject -Geometry $geometry -SampleBytes $sample64 -BoundaryBytes $boundary
             Ensure-ProgressState -State $state
+            if($null -ne $accuracySelection -and [bool]$accuracySelection.TestingOnly){$state.MapPurpose='TestingOnly'}else{$state.MapPurpose='Recovery'}
             $state.Progress.TargetDepth=$DiscoveryDepth
             $cache=New-ProbeCache -State $state
             Save-MapFile -State $state -Path $Map
         }
         if($StartDepth -gt $DiscoveryDepth){throw '-StartDepth cannot be greater than -DiscoveryDepth.'}
         $script:NeedsRecovery=$false; $script:LastFatalOffset=[int64]-1; $script:ActiveMapPath=$Map
-        [int64]$totalPlanned=[int64]([Math]::Pow(2,$DiscoveryDepth))+1
         Write-Host ''
-        Write-Host ("Disk: Disk {0} | {1} | PhysicalDrive{0} | {2}" -f $Disk,(Get-DiskDriveLetters -Number $Disk),$diskObject.FriendlyName)
-        Write-Host "Serial: $($diskObject.SerialNumber)"
-        Write-Host "Size: $(Format-Bytes $diskSize) | Sector: $sector bytes"
-        Write-Host "Algorithm: GOOD-first recovery-gated progressive dyadic discovery"
-        Write-Host "Passes: depth $StartDepth -> $DiscoveryDepth | Max coarse probes: $totalPlanned | Boundary: $(Format-Bytes $boundary)"
-        if($null -ne $accuracySelection){
-            Write-Host ("Accuracy: [{0}] {1} | target <= {2} MiB | actual nominal gap {3} | ~{4:N2}% raw sampled" -f $accuracySelection.Choice,$accuracySelection.Name,$accuracySelection.TargetMiB,(Format-Bytes $accuracySelection.ActualGap),$accuracySelection.SamplePct)
-            $profile=Get-DiskMediaProfile -DiskObject $diskObject
-            $roughSeconds=Get-ScanEstimateSeconds -DiskSize $diskSize -SampleBytes $sample64 -TargetDepth $DiscoveryDepth -CompletedDepth $completedDepth -SpeedMBps ([double]$profile.SpeedMBps)
-            Write-Host ("Very rough clean-disk ETA remaining: ~{0} | basis {1} ~{2:N0} MB/s | BAD/recovery adds time" -f (Format-ScanDuration $roughSeconds),$profile.Kind,$profile.SpeedMBps) -ForegroundColor DarkYellow
-        }
-        Write-Host "Sample: $(Format-Bytes $sample64) | Slow >= $SlowMs ms is BAD | Read timeout: $TimeoutMs ms | Fatal cancel wait: $CancelWaitMs ms"
+        Write-Host ("Disk: Disk {0} | {1} | {2}" -f $Disk,(Get-DiskDriveLetters -Number $Disk),$diskObject.FriendlyName)
+        Write-Host "Size: $(Format-Bytes $diskSize)"
+        Write-Host "Timeout: $TimeoutProfile | $TimeoutMs ms"
         Write-Host "Map: $Map"
         Write-Host ''
 
@@ -2331,12 +2811,12 @@ function Invoke-GoodFirstScan {
             foreach($offset in $offsets){
                 $n++
                 if(Test-InRanges -Offset ([int64]$offset) -Ranges $state.BadRanges){ Skip-ScanEtaUnit -Offset ([int64]$offset); Write-ScanEtaPulse; continue }
-                $p=Invoke-GoodProbe -Session $session -State $state -Cache $cache -Offset ([int64]$offset) -Length $sample -Timeout $TimeoutMs -CancelWait $CancelWaitMs -SlowThreshold $SlowMs -DiskSize $diskSize -SectorSize $sector -Reason ("DiscoveryDepth$depth")
+                $p=Invoke-GoodProbe -Session $session -State $state -Cache $cache -Offset ([int64]$offset) -Length $sample -Timeout $TimeoutMs -CancelWait $CancelWaitMs -DiskSize $diskSize -SectorSize $sector -Reason ("DiscoveryDepth$depth")
                 if($null -eq $p){ Complete-ScanEtaUnit -Offset ([int64]$offset); Write-ScanEtaPulse; continue }
                 if($p.IsBad){
                     if($null -ne $script:EtaRunWatch){$script:EtaLastOutputSeconds=$script:EtaRunWatch.Elapsed.TotalSeconds}
-                    Write-Host (("X  {0}  {1}  {2} ms | {3}" -f (Format-Bytes ([int64]$p.OffsetBytes)),$p.Status,$p.DurationMs,(Get-ScanProgressText))) -ForegroundColor Red
-                    Resolve-BadIsland -Session $session -State $state -Cache $cache -BadOffset ([int64]$p.OffsetBytes) -BoundaryBytes $boundary -SampleBytes $sample -Timeout $TimeoutMs -CancelWait $CancelWaitMs -SlowThreshold $SlowMs -DiskSize $diskSize -SectorSize $sector
+                    Write-Host (("X  {0}  {1}  {2} ms | {3}" -f (Format-Bytes ([int64]$p.OffsetBytes)),$p.Status,$(if($null -ne $p.PSObject.Properties['CycleMs']){$p.CycleMs}else{$p.DurationMs}),(Get-ScanProgressText))) -ForegroundColor Red
+                    Resolve-BadIsland -Session $session -State $state -Cache $cache -BadOffset ([int64]$p.OffsetBytes) -BoundaryBytes $boundary -SampleBytes $sample -Timeout $TimeoutMs -CancelWait $CancelWaitMs -DiskSize $diskSize -SectorSize $sector
                     Bridge-BadRuns -State $state -SampleBytes $sample64
                     # BAD discoveries are valuable recovery state: persist them immediately.
                     Save-MapFile -State $state -Path $Map
@@ -2357,7 +2837,7 @@ function Invoke-GoodFirstScan {
         # Resolve any BAD samples that were seen before a GOOD neighbor existed.
         foreach($bp in @($state.Probes|Where-Object {[string]$_.Class -eq 'BAD'})){
             if(-not (Test-InRanges -Offset ([int64]$bp.OffsetBytes) -Ranges $state.BadRanges)){
-                Resolve-BadIsland -Session $session -State $state -Cache $cache -BadOffset ([int64]$bp.OffsetBytes) -BoundaryBytes $boundary -SampleBytes $sample -Timeout $TimeoutMs -CancelWait $CancelWaitMs -SlowThreshold $SlowMs -DiskSize $diskSize -SectorSize $sector
+                Resolve-BadIsland -Session $session -State $state -Cache $cache -BadOffset ([int64]$bp.OffsetBytes) -BoundaryBytes $boundary -SampleBytes $sample -Timeout $TimeoutMs -CancelWait $CancelWaitMs -DiskSize $diskSize -SectorSize $sector
             }
         }
         Bridge-BadRuns -State $state -SampleBytes $sample64
@@ -2384,7 +2864,10 @@ function Invoke-GoodFirstScan {
 function Show-GoodReport {
     if([string]::IsNullOrWhiteSpace($Map)){throw 'Specify -Map path.'}
     $state=Load-MapFile -Path $Map
+    [void](Use-MapTimeoutSettings -State $state)
     if([int]$state.FormatVersion -ne 4){throw 'Report expects a recovery-gated GoodFirst FormatVersion 4 map.'}
+    Ensure-MapWorkflowMetadata -State $state
+    if((Get-MapPurpose -State $state) -eq 'TestingOnly'){Write-Host 'MAP PURPOSE: TESTING ONLY - use Fast or better before real recovery decisions.' -ForegroundColor Yellow}
     [int64]$size=[int64]$state.Disk.SizeBytes; $bad=@($state.BadRanges); $good=@($state.GoodRanges)
     if($state.Completed -and $good.Count -eq 0){$good=@(Build-GoodRanges -DiskSize $size -BadRanges $bad)}
     [int64]$gb=Get-RangeBytes -Ranges $good; [int64]$bb=Get-RangeBytes -Ranges $bad; [int64]$sector=[int64]$state.Disk.BytesPerSector
@@ -2393,6 +2876,7 @@ function Show-GoodReport {
     Write-Host "Serial: $($state.Disk.SerialNumber)"
     Write-Host "Completed: $($state.Completed) | Probes: $($state.Statistics.SamplesTested)"
     if($null -ne $state.PSObject.Properties['Progress'] -and [int]$state.Progress.LastCompletedDepth -gt 0){ Write-Host ("Completed depth: {0}" -f [int]$state.Progress.LastCompletedDepth) }
+    Write-Host ("Timeout: {0} | {1} ms" -f $TimeoutProfile,$TimeoutMs)
     Write-Host ''
     Write-Host (Get-AsciiMap -DiskSize $size -BadRanges $bad -Width $VisualWidth -Final ([bool]$state.Completed) -Probes $state.Probes)
     Write-Host ('O = accepted GOOD   | = excluded BAD')
@@ -2401,7 +2885,7 @@ function Show-GoodReport {
         Write-Host ("GOOD: {0} | {1:N0} sectors | {2:N3}%" -f (Format-Bytes $gb),[int64]($gb/$sector),(100*$gb/[double]$size)) -ForegroundColor Green
         Write-Host ("BAD : {0} | {1:N0} sectors | {2:N3}%" -f (Format-Bytes $bb),[int64]($bb/$sector),(100*$bb/[double]$size)) -ForegroundColor Red
     }
-    Write-Host ("Samples: GOOD {0:N0} | BAD {1:N0} | slow {2:N0} | timeout {3:N0} | fatal {4:N0} | error {5:N0}" -f $state.Statistics.GoodSamples,$state.Statistics.BadSamples,$state.Statistics.SlowSamples,$state.Statistics.TimeoutSamples,$state.Statistics.FatalTimeoutSamples,$state.Statistics.ErrorSamples)
+    Write-Host ("Samples: GOOD {0:N0} | BAD {1:N0} | timeout {2:N0} | fatal {3:N0} | error {4:N0}" -f $state.Statistics.GoodSamples,$state.Statistics.BadSamples,$state.Statistics.TimeoutSamples,$state.Statistics.FatalTimeoutSamples,$state.Statistics.ErrorSamples)
     if($bad.Count -gt 0){
         Write-Host ''; $i=0; @($bad|ForEach-Object{$i++;[pscustomobject]@{Band=$i;Start=Format-Bytes ([int64]$_.StartBytes);End=Format-Bytes ([int64]$_.EndBytesExclusive);Length=Format-Bytes ([int64]$_.EndBytesExclusive-[int64]$_.StartBytes)}})|Format-Table -AutoSize
     }
@@ -2540,26 +3024,27 @@ function Add-CopyRuntimeDiscovery {
 function Add-FreshRuntimeProbe {
     param(
         [Parameter(Mandatory=$true)]$Session,[Parameter(Mandatory=$true)]$State,[Parameter(Mandatory=$true)]$Cache,
-        [int64]$Offset,[int]$Length,[int]$Timeout,[int]$CancelWait,[int]$SlowThreshold,[int64]$DiskSize,[int]$SectorSize,
+        [int64]$Offset,[int]$Length,[int]$Timeout,[int]$CancelWait,[int64]$DiskSize,[int]$SectorSize,
         [string]$Reason='CopyRuntime'
     )
     if($script:NeedsRecovery){
-        Wait-DiskReadyAfterFatal -Session $Session -State $State -AvoidOffset $Offset -Length $Length -Timeout $Timeout -CancelWait $CancelWait -SlowThreshold $SlowThreshold -DiskSize $DiskSize -SectorSize $SectorSize
+        Wait-DiskReadyAfterFatal -Session $Session -State $State -AvoidOffset $Offset -Length $Length -Timeout $Timeout -CancelWait $CancelWait -DiskSize $DiskSize -SectorSize $SectorSize
     }
-    $probe=Test-RawBlock -Session $Session -Offset $Offset -Length $Length -Timeout $Timeout -CancelWait $CancelWait -SlowThreshold $SlowThreshold -DiskSize $DiskSize -SectorSize $SectorSize
+    $probe=Test-RawBlock -Session $Session -Offset $Offset -Length $Length -Timeout $Timeout -CancelWait $CancelWait -DiskSize $DiskSize -SectorSize $SectorSize
     if($null -eq $probe){return $null}
     if($probe.Status -eq 'FatalTimeout'){$script:NeedsRecovery=$true;$script:LastFatalOffset=[int64]$probe.OffsetBytes}
     $State.Statistics.SamplesTested=[int64]$State.Statistics.SamplesTested+1
     if($probe.IsBad){
         $State.Statistics.BadSamples=[int64]$State.Statistics.BadSamples+1
         switch($probe.Status){
-            'Slow'{$State.Statistics.SlowSamples++}
             'Timeout'{$State.Statistics.TimeoutSamples++}
             'FatalTimeout'{$State.Statistics.TimeoutSamples++;$State.Statistics.FatalTimeoutSamples++}
             default{$State.Statistics.ErrorSamples++}
         }
         Add-Evidence -State $State -Probe $probe
-    }else{$State.Statistics.GoodSamples=[int64]$State.Statistics.GoodSamples+1}
+    }else{
+        $State.Statistics.GoodSamples=[int64]$State.Statistics.GoodSamples+1
+    }
     $rec=[pscustomobject]@{OffsetBytes=[int64]$probe.OffsetBytes;LengthBytes=[int64]$probe.LengthBytes;Class=$(if($probe.IsBad){'BAD'}else{'GOOD'});Status=[string]$probe.Status;DurationMs=[int64]$probe.DurationMs;Win32Error=[int]$probe.Win32Error;Message=[string]$probe.Message;SessionRecovered=[bool]$probe.SessionRecovered;Reason=$Reason}
     $State.Probes=@($State.Probes)+$rec
     $Cache[[string][int64]$probe.OffsetBytes]=$rec
@@ -2570,7 +3055,7 @@ function Add-FreshRuntimeProbe {
 function Find-FreshRuntimeGood {
     param(
         $Session,$State,$Cache,[int64]$OriginBad,[ValidateSet('Left','Right')]$Direction,
-        [int64]$BoundaryBytes,[int]$SampleBytes,[int]$Timeout,[int]$CancelWait,[int]$SlowThreshold,[int64]$DiskSize,[int]$SectorSize
+        [int64]$BoundaryBytes,[int]$SampleBytes,[int]$Timeout,[int]$CancelWait,[int64]$DiskSize,[int]$SectorSize
     )
     [int64]$lastBad=$OriginBad
     [int64]$distance=[Math]::Max([int64](64*$script:MiB),[int64]($BoundaryBytes*2))
@@ -2587,7 +3072,7 @@ function Find-FreshRuntimeGood {
         if(Test-InRanges -Offset $candidate -Ranges $State.BadRanges){
             $lastBad=$candidate
         }else{
-            $p=Add-FreshRuntimeProbe -Session $Session -State $State -Cache $Cache -Offset $candidate -Length $SampleBytes -Timeout $Timeout -CancelWait $CancelWait -SlowThreshold $SlowThreshold -DiskSize $DiskSize -SectorSize $SectorSize -Reason ('CopyRuntimeEscape'+$Direction)
+            $p=Add-FreshRuntimeProbe -Session $Session -State $State -Cache $Cache -Offset $candidate -Length $SampleBytes -Timeout $Timeout -CancelWait $CancelWait -DiskSize $DiskSize -SectorSize $SectorSize -Reason ('CopyRuntimeEscape'+$Direction)
             if($null -ne $p -and -not $p.IsBad){return [pscustomobject]@{Good=[int64]$p.OffsetBytes;Bad=$lastBad;AtEdge=$false}}
             if($null -ne $p){
                 [int64]$newBad=[int64]$p.OffsetBytes
@@ -2605,7 +3090,7 @@ function Find-FreshRuntimeGood {
 function Refine-FreshRuntimeTransition {
     param(
         $Session,$State,$Cache,[int64]$GoodOffset,[int64]$BadOffset,[int64]$BoundaryBytes,
-        [int]$SampleBytes,[int]$Timeout,[int]$CancelWait,[int]$SlowThreshold,[int64]$DiskSize,[int]$SectorSize
+        [int]$SampleBytes,[int]$Timeout,[int]$CancelWait,[int64]$DiskSize,[int]$SectorSize
     )
     [int64]$g=$GoodOffset;[int64]$b=$BadOffset
     while([Math]::Abs($b-$g) -gt $BoundaryBytes){
@@ -2613,7 +3098,7 @@ function Refine-FreshRuntimeTransition {
         [int64]$mid=Align-Down -Value ($lo+[int64](($hi-$lo)/2)) -Alignment $SectorSize
         if($mid -le $lo -or $mid -ge $hi){break}
         if(Test-InRanges -Offset $mid -Ranges $State.BadRanges){$b=$mid;continue}
-        $p=Add-FreshRuntimeProbe -Session $Session -State $State -Cache $Cache -Offset $mid -Length $SampleBytes -Timeout $Timeout -CancelWait $CancelWait -SlowThreshold $SlowThreshold -DiskSize $DiskSize -SectorSize $SectorSize -Reason 'CopyRuntimeBoundary'
+        $p=Add-FreshRuntimeProbe -Session $Session -State $State -Cache $Cache -Offset $mid -Length $SampleBytes -Timeout $Timeout -CancelWait $CancelWait -DiskSize $DiskSize -SectorSize $SectorSize -Reason 'CopyRuntimeBoundary'
         if($null -eq $p){break}
         if($p.IsBad){
             $b=[int64]$p.OffsetBytes
@@ -2624,17 +3109,17 @@ function Refine-FreshRuntimeTransition {
 }
 
 function Resolve-FreshRuntimeBadIsland {
-    param($Session,$State,$Cache,[int64]$BadOffset,[int64]$BoundaryBytes,[int]$SampleBytes,[int]$Timeout,[int]$CancelWait,[int]$SlowThreshold,[int64]$DiskSize,[int]$SectorSize)
+    param($Session,$State,$Cache,[int64]$BadOffset,[int64]$BoundaryBytes,[int]$SampleBytes,[int]$Timeout,[int]$CancelWait,[int64]$DiskSize,[int]$SectorSize)
     $State.BadRanges=@(Merge-Ranges -Ranges (@($State.BadRanges)+[pscustomobject]@{StartBytes=$BadOffset;EndBytesExclusive=[Math]::Min($DiskSize,[int64]($BadOffset+$SampleBytes))}))
-    $left=Find-FreshRuntimeGood -Session $Session -State $State -Cache $Cache -OriginBad $BadOffset -Direction Left -BoundaryBytes $BoundaryBytes -SampleBytes $SampleBytes -Timeout $Timeout -CancelWait $CancelWait -SlowThreshold $SlowThreshold -DiskSize $DiskSize -SectorSize $SectorSize
-    $right=Find-FreshRuntimeGood -Session $Session -State $State -Cache $Cache -OriginBad $BadOffset -Direction Right -BoundaryBytes $BoundaryBytes -SampleBytes $SampleBytes -Timeout $Timeout -CancelWait $CancelWait -SlowThreshold $SlowThreshold -DiskSize $DiskSize -SectorSize $SectorSize
+    $left=Find-FreshRuntimeGood -Session $Session -State $State -Cache $Cache -OriginBad $BadOffset -Direction Left -BoundaryBytes $BoundaryBytes -SampleBytes $SampleBytes -Timeout $Timeout -CancelWait $CancelWait -DiskSize $DiskSize -SectorSize $SectorSize
+    $right=Find-FreshRuntimeGood -Session $Session -State $State -Cache $Cache -OriginBad $BadOffset -Direction Right -BoundaryBytes $BoundaryBytes -SampleBytes $SampleBytes -Timeout $Timeout -CancelWait $CancelWait -DiskSize $DiskSize -SectorSize $SectorSize
     [int64]$badStart=0;[int64]$badEnd=$DiskSize
     if($null -ne $left.Good){
-        $t=Refine-FreshRuntimeTransition -Session $Session -State $State -Cache $Cache -GoodOffset ([int64]$left.Good) -BadOffset ([int64]$left.Bad) -BoundaryBytes $BoundaryBytes -SampleBytes $SampleBytes -Timeout $Timeout -CancelWait $CancelWait -SlowThreshold $SlowThreshold -DiskSize $DiskSize -SectorSize $SectorSize
+        $t=Refine-FreshRuntimeTransition -Session $Session -State $State -Cache $Cache -GoodOffset ([int64]$left.Good) -BadOffset ([int64]$left.Bad) -BoundaryBytes $BoundaryBytes -SampleBytes $SampleBytes -Timeout $Timeout -CancelWait $CancelWait -DiskSize $DiskSize -SectorSize $SectorSize
         $badStart=[Math]::Min([int64]$t.BadOffset,[int64]([int64]$t.GoodOffset+$SampleBytes))
     }
     if($null -ne $right.Good){
-        $t=Refine-FreshRuntimeTransition -Session $Session -State $State -Cache $Cache -GoodOffset ([int64]$right.Good) -BadOffset ([int64]$right.Bad) -BoundaryBytes $BoundaryBytes -SampleBytes $SampleBytes -Timeout $Timeout -CancelWait $CancelWait -SlowThreshold $SlowThreshold -DiskSize $DiskSize -SectorSize $SectorSize
+        $t=Refine-FreshRuntimeTransition -Session $Session -State $State -Cache $Cache -GoodOffset ([int64]$right.Good) -BadOffset ([int64]$right.Bad) -BoundaryBytes $BoundaryBytes -SampleBytes $SampleBytes -Timeout $Timeout -CancelWait $CancelWait -DiskSize $DiskSize -SectorSize $SectorSize
         $badEnd=[Math]::Max([int64]([int64]$t.BadOffset+$SampleBytes),[int64]$t.GoodOffset)
     }
     if($badEnd -le $badStart){$badEnd=[Math]::Min($DiskSize,[int64]($badStart+$SampleBytes))}
@@ -2665,13 +3150,13 @@ function Invoke-CopyRuntimeMapUpdate {
         $geo=$raw.GetGeometry();$diskSize=[int64]$geo.DiskSizeBytes;$sectorSize=[int]$geo.BytesPerSector
         # Copy-file failures can leave the device busy even though they did not pass through RawDiskSession.
         # Gate all confirmation probes behind a known-GOOD readiness check to avoid poisoning the map.
-        Wait-CopyStorageReady -Session $raw -State $State -Length $sampleBytes -Timeout $TimeoutMs -CancelWait $CancelWaitMs -SlowThreshold $SlowMs -DiskSize $diskSize -SectorSize $sectorSize -AvoidOffset ([int64]$segments[0].PhysicalStart)
+        Wait-CopyStorageReady -Session $raw -State $State -Length $sampleBytes -Timeout $TimeoutMs -CancelWait $CancelWaitMs -DiskSize $diskSize -SectorSize $sectorSize -AvoidOffset ([int64]$segments[0].PhysicalStart)
         $confirmed=$null
         foreach($seg in $segments){
             [int64]$cursor=[int64]$seg.PhysicalStart
             [int64]$end=[int64]$seg.PhysicalEnd
             while($cursor -lt $end){
-                $p=Add-FreshRuntimeProbe -Session $raw -State $State -Cache $cache -Offset $cursor -Length $sampleBytes -Timeout $TimeoutMs -CancelWait $CancelWaitMs -SlowThreshold $SlowMs -DiskSize $diskSize -SectorSize $sectorSize -Reason 'CopyRuntimeConfirm'
+                $p=Add-FreshRuntimeProbe -Session $raw -State $State -Cache $cache -Offset $cursor -Length $sampleBytes -Timeout $TimeoutMs -CancelWait $CancelWaitMs -DiskSize $diskSize -SectorSize $sectorSize -Reason 'CopyRuntimeConfirm'
                 if($null -ne $p -and $p.IsBad){$confirmed=$p;break}
                 [int64]$next=[int64]($cursor+$sampleBytes)
                 if($next -le $cursor){break}
@@ -2686,7 +3171,7 @@ function Invoke-CopyRuntimeMapUpdate {
         }
         [int64]$trigger=[int64]$confirmed.OffsetBytes
         Write-Host (("MAP REFINE {0} | confirmed raw BAD at {1}" -f $Item.RelativePath,(Format-Bytes $trigger))+(Get-CopyTimingSuffix)) -ForegroundColor Magenta
-        Resolve-FreshRuntimeBadIsland -Session $raw -State $State -Cache $cache -BadOffset $trigger -BoundaryBytes $boundaryBytes -SampleBytes $sampleBytes -Timeout $TimeoutMs -CancelWait $CancelWaitMs -SlowThreshold $SlowMs -DiskSize $diskSize -SectorSize $sectorSize
+        Resolve-FreshRuntimeBadIsland -Session $raw -State $State -Cache $cache -BadOffset $trigger -BoundaryBytes $boundaryBytes -SampleBytes $sampleBytes -Timeout $TimeoutMs -CancelWait $CancelWaitMs -DiskSize $diskSize -SectorSize $sectorSize
         Bridge-BadRuns -State $State -SampleBytes $sampleBytes
         $State.BadRanges=@(Merge-Ranges -Ranges $State.BadRanges)
         $State.GoodRanges=@(Build-GoodRanges -DiskSize $diskSize -BadRanges $State.BadRanges)
@@ -2923,7 +3408,7 @@ function Show-LostFiles {
 }
 
 function Wait-CopyStorageReady {
-    param([Parameter(Mandatory=$true)]$Session,[Parameter(Mandatory=$true)]$State,[int]$Length,[int]$Timeout,[int]$CancelWait,[int]$SlowThreshold,[int64]$DiskSize,[int]$SectorSize,[int64]$AvoidOffset=0)
+    param([Parameter(Mandatory=$true)]$Session,[Parameter(Mandatory=$true)]$State,[int]$Length,[int]$Timeout,[int]$CancelWait,[int64]$DiskSize,[int]$SectorSize,[int64]$AvoidOffset=0)
     $anchors=@(Get-RecoveryAnchorOffsets -State $State -AvoidOffset $AvoidOffset)
     if($anchors.Count -eq 0){Start-Sleep -Milliseconds 1000;return}
     [int]$attempt=0
@@ -2934,7 +3419,7 @@ function Wait-CopyStorageReady {
         [int]$quiet=[Math]::Min([int]4000,[int](500*[Math]::Pow(2,[Math]::Min(3,$attempt-1))))
         Start-Sleep -Milliseconds $quiet
         [int64]$anchor=[int64]$anchors[($attempt-1)%$anchors.Count]
-        $ready=Test-RawBlock -Session $Session -Offset $anchor -Length $Length -Timeout $readyTimeout -CancelWait $readyCancel -SlowThreshold $SlowThreshold -DiskSize $DiskSize -SectorSize $SectorSize
+        $ready=Test-RawBlock -Session $Session -Offset $anchor -Length $Length -Timeout $readyTimeout -CancelWait $readyCancel -DiskSize $DiskSize -SectorSize $SectorSize
         if($null -ne $ready -and -not $ready.IsBad){Write-Host (("O  storage ready at known-GOOD anchor {0}" -f (Format-Bytes $anchor))+(Get-CopyTimingSuffix)) -ForegroundColor DarkGreen;return}
         $status=if($null -eq $ready){'NoResult'}else{[string]$ready.Status}
         Write-Host ((".  storage still busy at known-GOOD anchor {0} -> {1}; no file classified" -f (Format-Bytes $anchor),$status)+(Get-CopyTimingSuffix)) -ForegroundColor DarkYellow
@@ -3053,9 +3538,13 @@ function Invoke-GoodCopy {
     if([string]::IsNullOrWhiteSpace($Destination)){$Destination=Read-Host 'Destination drive/path (for example F:\)'}
     if([string]::IsNullOrWhiteSpace($Source) -or [string]::IsNullOrWhiteSpace($Destination)){throw 'Source and destination are required.'}
     $state=Load-MapFile -Path $Map
+    [void](Use-MapTimeoutSettings -State $state)
     if([int]$state.FormatVersion -ne 4 -or [string]$state.Algorithm -ne 'GoodFirstRecoveryGated'){throw 'Copy expects a recovery-gated GoodFirst FormatVersion 4 map.'}
     Ensure-ProgressState -State $state
     $src=Get-VolumeContextForCopy -Path $Source
+    $resolvedDestination=Resolve-BootSystemDestinationRoot -Path $Destination
+    if($resolvedDestination -ine [IO.Path]::GetFullPath($Destination)){Write-Host ("Boot/system root protected; destination set to: {0}" -f $resolvedDestination) -ForegroundColor Yellow}
+    $Destination=$resolvedDestination
     $dst=Get-VolumeContextForCopy -Path $Destination
     if([string]$src.FileSystem -ne 'NTFS'){throw "Source $($src.DriveLetter): must be NTFS for MFT/extent mapping."}
     if([int]$src.DiskNumber -ne [int]$state.Disk.Number){throw "Source $($src.DriveLetter): is on PhysicalDrive$($src.DiskNumber), but map belongs to PhysicalDrive$($state.Disk.Number)."}
@@ -3557,7 +4046,7 @@ function Invoke-SurgicalFastBlock {
     [bool]$complete=($good -eq [int64]$Length)
     [int64]$failed=[Math]::Max([int64]0,[int64]$Length-$good)
     if(-not $complete -and -not $DeferRecovery -and [string]$rr.Status -in @('FatalTimeout','Timeout') -and $null -ne $RawSession){
-        Wait-CopyStorageReady -Session $RawSession -State $State -Length ([int](64KB)) -Timeout $TimeoutMs -CancelWait $CancelWaitMs -SlowThreshold $SlowMs -DiskSize $DiskSize -SectorSize $SectorSize -AvoidOffset $AvoidOffset
+        Wait-CopyStorageReady -Session $RawSession -State $State -Length ([int](64KB)) -Timeout $TimeoutMs -CancelWait $CancelWaitMs -DiskSize $DiskSize -SectorSize $SectorSize -AvoidOffset $AvoidOffset
     }
     return [pscustomobject]@{Complete=$complete;GoodBytes=$good;FailedStart=[int64]($Offset+$good);FailedLength=$failed;Status=[string]$rr.Status}
 }
@@ -3625,7 +4114,7 @@ function Invoke-SurgicalFileReadFast {
                     $Context.Unreadable.Add([pscustomobject]@{StartBytes=[int64]$br.FailedStart;EndBytesExclusive=[int64]($br.FailedStart+$br.FailedLength)})
                     $Context.UnreadableBytes=[int64]$Context.UnreadableBytes+[int64]$br.FailedLength
                     if($null -eq $SourceContext -and [string]$br.Status -in @('FatalTimeout','Timeout') -and $null -ne $RawSession){
-                        Wait-CopyStorageReady -Session $RawSession -State $State -Length ([int](64KB)) -Timeout $TimeoutMs -CancelWait $CancelWaitMs -SlowThreshold $SlowMs -DiskSize $DiskSize -SectorSize $SectorSize -AvoidOffset $AvoidOffset
+                        Wait-CopyStorageReady -Session $RawSession -State $State -Length ([int](64KB)) -Timeout $TimeoutMs -CancelWait $CancelWaitMs -DiskSize $DiskSize -SectorSize $SectorSize -AvoidOffset $AvoidOffset
                     }
                 }
             }
@@ -3767,7 +4256,7 @@ function Invoke-SurgicalFileRead {
                     break
                 }
                 if([string]$rr.Status -in @('FatalTimeout','Timeout') -and $null -ne $RawSession){
-                    Wait-CopyStorageReady -Session $RawSession -State $State -Length ([int](64KB)) -Timeout $TimeoutMs -CancelWait $CancelWaitMs -SlowThreshold $SlowMs -DiskSize $DiskSize -SectorSize $SectorSize -AvoidOffset $AvoidOffset
+                    Wait-CopyStorageReady -Session $RawSession -State $State -Length ([int](64KB)) -Timeout $TimeoutMs -CancelWait $CancelWaitMs -DiskSize $DiskSize -SectorSize $SectorSize -AvoidOffset $AvoidOffset
                 }
                 if([string]$rr.Status -eq 'Error'){break}
             }
@@ -3864,7 +4353,7 @@ function Assert-SurgicalMapReady {
 function Invoke-SurgicalBadRecovery {
     Assert-Administrator
     if([string]::IsNullOrWhiteSpace($Map)){throw 'Specify -Map path.'}
-    $state=Load-MapFile -Path $Map;Ensure-ProgressState -State $state
+    $state=Load-MapFile -Path $Map;[void](Use-MapTimeoutSettings -State $state);Ensure-ProgressState -State $state
     [void](Assert-SurgicalMapReady -State $state)
     if([string]::IsNullOrWhiteSpace($Source)){$Source=Read-Host 'Source drive/path (for example E:\)'}
     if([string]::IsNullOrWhiteSpace($Destination)){$Destination=Read-Host 'Destination drive/path (for example F:\)'}
@@ -3873,6 +4362,7 @@ function Invoke-SurgicalBadRecovery {
     $src=Get-VolumeContextForCopy -Path $Source
     if([int]$src.DiskNumber -ne [int]$state.Disk.Number){throw "Source $($src.DriveLetter): is on PhysicalDrive$($src.DiskNumber), but map belongs to PhysicalDrive$($state.Disk.Number)."}
     $sourceRoot=$src.FullPath.TrimEnd('\')+'\'
+    $Destination=Resolve-BootSystemDestinationRoot -Path $Destination
     $arRoot=Get-ArRecoveryRoot -DestinationPath $Destination
     if(-not [IO.Directory]::Exists($arRoot)){[void][IO.Directory]::CreateDirectory($arRoot)}
     $arState=Read-ArState -ArRoot $arRoot;$arStateDict=Get-ArStateDictionary -State $arState
@@ -4069,10 +4559,12 @@ function Invoke-AdaptiveVerify {
     Assert-Administrator
     if([string]::IsNullOrWhiteSpace($Map)){throw 'Specify -Map path.'}
     $state=Load-MapFile -Path $Map
+    [void](Use-MapTimeoutSettings -State $state)
     $copyReport=Get-CopyReportPath -MapPath $Map
     if([string]::IsNullOrWhiteSpace($Source)){$Source=Get-CopyReportHeaderValue -ReportPath $copyReport -Name 'Source'}
     if([string]::IsNullOrWhiteSpace($Destination)){$Destination=Get-CopyReportHeaderValue -ReportPath $copyReport -Name 'Destination'}
     if([string]::IsNullOrWhiteSpace($Source) -or [string]::IsNullOrWhiteSpace($Destination)){throw 'Verify needs source and destination; run Copy first or provide -Source and -Destination.'}
+    $Destination=Resolve-BootSystemDestinationRoot -Path $Destination
     $src=Get-VolumeContextForCopy -Path $Source;$sourceRoot=$src.FullPath.TrimEnd('\\')+'\\';$destRoot=(Resolve-LocalFilePath -Path $Destination).TrimEnd('\\')+'\\'
     if([int]$src.DiskNumber -ne [int]$state.Disk.Number){throw 'Verify source does not match the selected map disk.'}
     $lostDict=[System.Collections.Generic.Dictionary[string,object]]::new([StringComparer]::OrdinalIgnoreCase)
@@ -4107,7 +4599,7 @@ function Invoke-AdaptiveVerify {
             # A timed source-hash failure can leave the device busy. Gate the next file behind a known-GOOD anchor
             # so Full Verify does not cascade one physical stall into many false SOURCE_BAD results.
             if([string]$sh.Status -in @('FatalTimeout','Timeout')){
-                $vr=$null;try{$vr=[AdaptiveDiskNativeV041.RawDiskSession]::new([int]$src.DiskNumber);$vg=$vr.GetGeometry();Wait-CopyStorageReady -Session $vr -State $state -Length ([int](64KB)) -Timeout $TimeoutMs -CancelWait $CancelWaitMs -SlowThreshold $SlowMs -DiskSize ([int64]$vg.DiskSizeBytes) -SectorSize ([int]$vg.BytesPerSector) -AvoidOffset 0}catch{}finally{if($null -ne $vr){$vr.Dispose()}}
+                $vr=$null;try{$vr=[AdaptiveDiskNativeV041.RawDiskSession]::new([int]$src.DiskNumber);$vg=$vr.GetGeometry();Wait-CopyStorageReady -Session $vr -State $state -Length ([int](64KB)) -Timeout $TimeoutMs -CancelWait $CancelWaitMs -DiskSize ([int64]$vg.DiskSizeBytes) -SectorSize ([int]$vg.BytesPerSector) -AvoidOffset 0}catch{}finally{if($null -ne $vr){$vr.Dispose()}}
             }
             continue
         }
@@ -4128,15 +4620,17 @@ function Get-UnmappedRecoveryOutcome {
     param(
         [Parameter(Mandatory=$true)][string]$MapPath,
         [Parameter(Mandatory=$true)][string]$CopyReportPath,
-        [int]$CurrentUnmappedCount=0
+        [int]$CurrentUnmappedCount=0,
+        [string]$DestinationPath=''
     )
     try{
         $full=Resolve-LocalFilePath -Path $MapPath
         $dir=[IO.Path]::GetDirectoryName($full);$name=[IO.Path]::GetFileNameWithoutExtension($full)
         $latest=Get-ChildItem -LiteralPath $dir -Filter ($name+'.unmapped-recovery-*.txt') -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
-        if($null -eq $latest){return [pscustomobject]@{Found=$false;Exhausted=$false;ReportPath=$null;Candidates=0;FullyRecovered=0;Partial=0;Failed=0;Stale=$true}}
-        [int64]$candidates=0;[int64]$fullRecovered=0;[int64]$partial=0;[int64]$failed=0;[int64]$reportGeneration=0
+        if($null -eq $latest){return [pscustomobject]@{Found=$false;Exhausted=$false;ReportPath=$null;Candidates=0;FullyRecovered=0;Partial=0;Failed=0;Stale=$true;DestinationMismatch=$false}}
+        [int64]$candidates=0;[int64]$fullRecovered=0;[int64]$partial=0;[int64]$failed=0;[int64]$reportGeneration=0;[string]$reportOutput=''
         foreach($line in [IO.File]::ReadLines($latest.FullName)){
+            if($line -match '^Output:\s*(.+?)\s*$'){$reportOutput=$Matches[1].Trim();continue}
             if($line -match '^RecoveryGeneration:\s*([0-9]+)\s*$'){$reportGeneration=[int64]$Matches[1];continue}
             if($line -match '^Candidates:\s*(.+?)\s*$'){$v=([string]$Matches[1] -replace '[^0-9]','');if($v){$candidates=[int64]$v};continue}
             if($line -match '^Fully recovered:\s*(.+?)\s*$'){$v=([string]$Matches[1] -replace '[^0-9]','');if($v){$fullRecovered=[int64]$v};continue}
@@ -4151,27 +4645,36 @@ function Get-UnmappedRecoveryOutcome {
         }
         [int64]$currentGeneration=0;try{$currentGeneration=Get-RecoveryGeneration -State (Load-MapFile -Path $full)}catch{}
         [bool]$stale=if($reportGeneration -gt 0 -and $currentGeneration -gt 0){$reportGeneration -lt $currentGeneration}else{$latest.LastWriteTimeUtc -lt $baseline}
+        [bool]$destinationMismatch=$false
+        if(-not [string]::IsNullOrWhiteSpace($DestinationPath)){
+            try{
+                $expected=(Join-Path (Get-ArRecoveryRoot -DestinationPath $DestinationPath) 'unmapped')
+                $destinationMismatch=([IO.Path]::GetFullPath($reportOutput).TrimEnd('\\') -ine [IO.Path]::GetFullPath($expected).TrimEnd('\\'))
+            }catch{$destinationMismatch=$true}
+            if($destinationMismatch){$stale=$true}
+        }
         [bool]$allAttempted=($candidates -gt 0 -and ($fullRecovered+$partial+$failed) -ge $candidates)
         [bool]$remainingAlreadyFailed=($CurrentUnmappedCount -gt 0 -and $failed -ge $CurrentUnmappedCount)
         [bool]$exhausted=(-not $stale -and $allAttempted -and $remainingAlreadyFailed)
-        return [pscustomobject]@{Found=$true;Exhausted=$exhausted;ReportPath=$latest.FullName;Candidates=$candidates;FullyRecovered=$fullRecovered;Partial=$partial;Failed=$failed;Stale=$stale}
+        return [pscustomobject]@{Found=$true;Exhausted=$exhausted;ReportPath=$latest.FullName;Candidates=$candidates;FullyRecovered=$fullRecovered;Partial=$partial;Failed=$failed;Stale=$stale;DestinationMismatch=$destinationMismatch;ReportOutput=$reportOutput}
     }catch{
-        return [pscustomobject]@{Found=$false;Exhausted=$false;ReportPath=$null;Candidates=0;FullyRecovered=0;Partial=0;Failed=0;Stale=$true}
+        return [pscustomobject]@{Found=$false;Exhausted=$false;ReportPath=$null;Candidates=0;FullyRecovered=0;Partial=0;Failed=0;Stale=$true;DestinationMismatch=$false}
     }
 }
 
 function Invoke-RecoverUnmapped {
     Assert-Administrator
     if([string]::IsNullOrWhiteSpace($Map)){throw 'Specify -Map path.'}
-    $state=Load-MapFile -Path $Map;[void](Assert-SurgicalMapReady -State $state)
+    $state=Load-MapFile -Path $Map;[void](Use-MapTimeoutSettings -State $state);[void](Assert-SurgicalMapReady -State $state)
     $copyReport=Get-CopyReportPath -MapPath $Map;if(-not [IO.File]::Exists($copyReport)){throw 'Copy report is required before UNMAPPED recovery.'}
     if([string]::IsNullOrWhiteSpace($Source)){$Source=Get-CopyReportHeaderValue -ReportPath $copyReport -Name 'Source'}
     if([string]::IsNullOrWhiteSpace($Destination)){$Destination=Get-CopyReportHeaderValue -ReportPath $copyReport -Name 'Destination'}
     if([string]::IsNullOrWhiteSpace($Source) -or [string]::IsNullOrWhiteSpace($Destination)){throw 'RecoverUnmapped needs source and destination.'}
+    $Destination=Resolve-BootSystemDestinationRoot -Path $Destination
     $src=Get-VolumeContextForCopy -Path $Source;if([int]$src.DiskNumber -ne [int]$state.Disk.Number){throw 'Source does not match map disk.'}
     $sourceRoot=$src.FullPath.TrimEnd('\\')+'\\';$arRoot=Get-ArRecoveryRoot -DestinationPath $Destination;$outRoot=Join-Path $arRoot 'unmapped';if(-not [IO.Directory]::Exists($outRoot)){[void][IO.Directory]::CreateDirectory($outRoot)}
     $lost=@(Get-LostEntriesFromReport -ReportPath $copyReport|Where-Object {$_.Category -eq 'UNMAPPED'})
-    $existingOutcome=Get-UnmappedRecoveryOutcome -MapPath $Map -CopyReportPath $copyReport -CurrentUnmappedCount $lost.Count
+    $existingOutcome=Get-UnmappedRecoveryOutcome -MapPath $Map -CopyReportPath $copyReport -CurrentUnmappedCount $lost.Count -DestinationPath $Destination
     if($lost.Count -gt 0 -and [bool]$existingOutcome.Exhausted){Write-Host '';Write-Host 'Nothing to do: all current UNMAPPED candidates were already attempted for the current map state.' -ForegroundColor Green;return}
     $report=Get-UnmappedRecoveryReportPath -MapPath $Map;$runId=New-AdaptiveRunId;[int64]$umRevision=Get-MapRevision -State $state;[int64]$umGeneration=Get-RecoveryGeneration -State $state;[IO.File]::WriteAllText($report,("AdaptiveDisk UNMAPPED File-ID Recovery`r`nRunId: {0}`r`nGenerated: {1:o}`r`nSource: {2}`r`nOutput: {3}`r`nMapRevision: {4}`r`nRecoveryGeneration: {5}`r`nCandidates: {6}`r`n" -f $runId,[DateTime]::Now,$sourceRoot,$outRoot,$umRevision,$umGeneration,$lost.Count),[Text.UTF8Encoding]::new($false))
     Write-Host '';Write-Host 'AdaptiveDisk UNMAPPED File-ID Recovery' -ForegroundColor Cyan;Write-Host ("Candidates: {0:N0}" -f $lost.Count);Write-Host "Output: $outRoot"
@@ -4226,7 +4729,7 @@ function Get-ConfirmedBadTriggerForRange {
 function Invoke-RefineBadRanges {
     Assert-Administrator
     if([string]::IsNullOrWhiteSpace($Map)){throw 'Specify -Map path.'}
-    $state=Load-MapFile -Path $Map;[void](Assert-SurgicalMapReady -State $state)
+    $state=Load-MapFile -Path $Map;[void](Use-MapTimeoutSettings -State $state);[void](Assert-SurgicalMapReady -State $state)
     [int64]$diskSize=[int64]$state.Disk.SizeBytes;[int]$sector=if($null -ne $state.Disk.PSObject.Properties['BytesPerSector']){[int]$state.Disk.BytesPerSector}else{512};[int]$sample=if($null -ne $state.PSObject.Properties['Parameters']){[int][int64]$state.Parameters.SampleBytes}else{[int](1MB)};[int64]$boundary=[int64]$RefineMiB*$script:MiB
     $raw=$null;[int64]$before=Get-RangeBytes -Ranges $state.BadRanges;[int64]$shrunk=0;[int64]$skipped=0;$snapshot=@($state.BadRanges)
     Write-Host '';Write-Host 'AdaptiveDisk Refine BAD Boundaries' -ForegroundColor Cyan;Write-Host ("Ranges: {0:N0} | target boundary ~{1}" -f $snapshot.Count,(Format-Bytes $boundary))
@@ -4241,7 +4744,7 @@ function Invoke-RefineBadRanges {
             [int64]$oldLen=[int64]$t.EndBytesExclusive-[int64]$t.StartBytes;$cache=New-ProbeCache -State $state
             try{
                 $state.BadRanges=$others
-                Resolve-FreshRuntimeBadIsland -Session $raw -State $state -Cache $cache -BadOffset $trigger -BoundaryBytes $boundary -SampleBytes $sample -Timeout $TimeoutMs -CancelWait $CancelWaitMs -SlowThreshold $SlowMs -DiskSize $diskSize -SectorSize $sector
+                Resolve-FreshRuntimeBadIsland -Session $raw -State $state -Cache $cache -BadOffset $trigger -BoundaryBytes $boundary -SampleBytes $sample -Timeout $TimeoutMs -CancelWait $CancelWaitMs -DiskSize $diskSize -SectorSize $sector
                 $cand=@($state.BadRanges|Where-Object {$trigger -ge [int64]$_.StartBytes -and $trigger -lt [int64]$_.EndBytesExclusive}|Select-Object -First 1)
                 if($cand.Count -gt 0){[int64]$newLen=[int64]$cand[0].EndBytesExclusive-[int64]$cand[0].StartBytes;if($newLen -lt $oldLen){$shrunk+=($oldLen-$newLen);[void](Bump-MapRevision -State $state -Reason 'RefineReclaimed' -RecoveryGenerationChange:$true);Write-Host ("REFINED {0}-{1} -> {2}-{3} | saved {4}" -f (Format-Bytes ([int64]$t.StartBytes)),(Format-Bytes ([int64]$t.EndBytesExclusive)),(Format-Bytes ([int64]$cand[0].StartBytes)),(Format-Bytes ([int64]$cand[0].EndBytesExclusive)),(Format-Bytes ($oldLen-$newLen))) -ForegroundColor Green}else{$state.BadRanges=@(Merge-Ranges -Ranges (@($others)+$t))}}
                 else{$state.BadRanges=@(Merge-Ranges -Ranges (@($others)+$t))}
@@ -4378,37 +4881,121 @@ function Get-CachedWizardMapState {
     return $st
 }
 
+function Get-LocalPathDiskNumber {
+    param([Parameter(Mandatory=$true)][string]$Path)
+    try{
+        $full=Resolve-LocalFilePath -Path $Path
+        $root=[IO.Path]::GetPathRoot($full)
+        if($root -notmatch '^([A-Za-z]):\\'){return -1}
+        $letter=[char]$matches[1]
+        $part=Get-Partition -DriveLetter $letter -ErrorAction Stop | Select-Object -First 1
+        return [int]$part.DiskNumber
+    }catch{return -1}
+}
+
+function Get-WizardSafeMapDirectory {
+    [string]$base=$env:LOCALAPPDATA
+    if([string]::IsNullOrWhiteSpace($base)){$base=[Environment]::GetFolderPath('LocalApplicationData')}
+    $dir=Join-Path $base 'AdaptiveDisk\Maps'
+    if(-not [IO.Directory]::Exists($dir)){[void][IO.Directory]::CreateDirectory($dir)}
+    return $dir
+}
+
+function Get-WizardMapFileName {
+    param([Parameter(Mandatory=$true)]$DiskObject)
+    $id=Get-DiskIdentityInfo -DiskObject $DiskObject
+    [string]$model=([regex]::Replace(([string]$DiskObject.FriendlyName).Trim(),'[^A-Za-z0-9]+','-')).Trim('-')
+    if([string]::IsNullOrWhiteSpace($model)){$model='Disk'}
+    if($model.Length -gt 56){$model=$model.Substring(0,56).Trim('-')}
+    [string]$serial=if([string]$id.IdentitySource -eq 'Serial'){([regex]::Replace(([string]$id.Serial).Trim(),'[^A-Za-z0-9]+','-')).Trim('-')}else{''}
+    if($serial.Length -gt 32){$serial=$serial.Substring(0,32).Trim('-')}
+    [string]$suffix='-id'+[string]$id.ShortIdentity
+    [string]$stem=$model
+    if(-not [string]::IsNullOrWhiteSpace($serial)){$stem+='-'+$serial}
+    $stem+=$suffix
+    return $stem+'-good-map-v4.json'
+}
+
+function Ensure-WizardMapOffSourceDisk {
+    param([Parameter(Mandatory=$true)][string]$MapPath,[Parameter(Mandatory=$true)]$DiskObject)
+    if((Get-LocalPathDiskNumber -Path $MapPath) -ne [int]$DiskObject.Number){return $MapPath}
+    $safe=Join-Path (Get-WizardSafeMapDirectory) (Get-WizardMapFileName -DiskObject $DiskObject)
+    if([IO.File]::Exists($MapPath)){
+        try{
+            $state=Load-MapFile -Path $MapPath
+            if(-not (Test-MapDiskIdentity -State $state -DiskObject $DiskObject)){throw 'Map identity/serial does not match the selected physical disk.'}
+            [void](Set-MapDiskIdentity -State $state -DiskObject $DiskObject)
+            Save-MapFile -State $state -Path $safe
+            Write-Host ("Map metadata moved off the selected source disk: {0}" -f $safe) -ForegroundColor Yellow
+        }catch{throw "The map is stored on the selected source disk and could not be migrated off-source. $($_.Exception.Message)"}
+    }
+    return $safe
+}
+
+function Assert-MapPathOffSourceDisk {
+    param([Parameter(Mandatory=$true)][string]$MapPath,[Parameter(Mandatory=$true)][int]$SourceDiskNumber)
+    if((Get-LocalPathDiskNumber -Path $MapPath) -eq $SourceDiskNumber){
+        throw "The map path is on the selected source disk. AdaptiveDisk keeps the source read-only; place -Map on another physical disk."
+    }
+}
+
 function Find-WizardMapsForDisk {
     param([Parameter(Mandatory=$true)]$DiskObject)
-    [string]$serial=([string]$DiskObject.SerialNumber).Trim()
-    [string]$number=[string]$DiskObject.Number
-    [string]$size=[string][int64]$DiskObject.Size
+    $id=Get-DiskIdentityInfo -DiskObject $DiskObject
+    [string]$serial=if([string]$id.IdentitySource -eq 'Serial'){([string]$id.Serial).Trim()}else{''}
+    [string]$identity=[string]$id.Identity
+    [string]$canonicalName=Get-WizardMapFileName -DiskObject $DiskObject
     $result=[System.Collections.Generic.List[object]]::new()
-    foreach($f in @(Get-ChildItem -LiteralPath (Get-Location).Path -Filter '*.json' -File -ErrorAction SilentlyContinue | Where-Object {$_.Name -notmatch '(?i)PRESERVED|\.tmp'})){
+    $searchDirs=@((Get-Location).Path,(Get-WizardSafeMapDirectory)) | Select-Object -Unique
+    foreach($searchDir in $searchDirs){
+      foreach($f in @(Get-ChildItem -LiteralPath $searchDir -Filter '*.json' -File -ErrorAction SilentlyContinue | Where-Object {$_.Name -notmatch '(?i)PRESERVED|\.tmp|\.destination\.json$'})){
         $sr=$null
         try{
-            $sr=[IO.StreamReader]::new($f.FullName,[Text.Encoding]::UTF8,$true,65536)
-            $buf=New-Object char[] 65536
+            $sr=[IO.StreamReader]::new($f.FullName,[Text.Encoding]::UTF8,$true,131072)
+            $buf=New-Object char[] 131072
             [int]$n=$sr.ReadBlock($buf,0,$buf.Length)
             if($n -le 0){continue}
             [string]$head=-join $buf[0..($n-1)]
             if($head -notmatch '"FormatVersion"\s*:\s*4'){continue}
             if($head -notmatch '"Algorithm"\s*:\s*"GoodFirstRecoveryGated"'){continue}
             [bool]$match=$false
-            if(-not [string]::IsNullOrWhiteSpace($serial) -and $head.IndexOf($serial,[StringComparison]::OrdinalIgnoreCase) -ge 0){$match=$true}
-            elseif($head -match ('"Number"\s*:\s*'+[regex]::Escape($number)) -and $head -match ('"SizeBytes"\s*:\s*'+[regex]::Escape($size))){$match=$true}
+            if($head.IndexOf($identity,[StringComparison]::OrdinalIgnoreCase) -ge 0){$match=$true}
+            elseif(-not [string]::IsNullOrWhiteSpace($serial) -and $head -match ('"SerialNumber"\s*:\s*"'+[regex]::Escape($serial)+'"')){$match=$true}
+            # Never auto-match a legacy map using only Disk Number/model/size: identical disks can swap numbers.
             if($match){$result.Add($f)}
         }catch{}finally{if($null -ne $sr){$sr.Dispose()}}
+      }
     }
-    return @($result.ToArray() | Sort-Object LastWriteTime -Descending)
+    $all=@($result.ToArray() | Sort-Object LastWriteTime -Descending)
+    $canonical=@($all | Where-Object {$_.Name -eq $canonicalName})
+    if($canonical.Count -gt 0){return @($canonical | Select-Object -First 1)}
+    return $all
+}
+
+function Ensure-WizardCanonicalMapPath {
+    param([Parameter(Mandatory=$true)][string]$MapPath,[Parameter(Mandatory=$true)]$DiskObject)
+    if(-not [IO.File]::Exists($MapPath)){return $MapPath}
+    $current=Resolve-LocalFilePath -Path $MapPath
+    $canonical=Join-Path ([IO.Path]::GetDirectoryName($current)) (Get-WizardMapFileName -DiskObject $DiskObject)
+    $state=Load-MapFile -Path $current
+    if(-not (Test-MapDiskIdentity -State $state -DiskObject $DiskObject)){throw 'Selected map does not belong to this physical disk.'}
+    [bool]$needsIdentity=($null -eq $state.Disk.PSObject.Properties['DiskIdentity'] -or [string]::IsNullOrWhiteSpace([string]$state.Disk.DiskIdentity))
+    [bool]$numberChanged=([int]$state.Disk.Number -ne [int]$DiskObject.Number)
+    [void](Set-MapDiskIdentity -State $state -DiskObject $DiskObject)
+    if([string]::Equals($current,$canonical,[StringComparison]::OrdinalIgnoreCase)){
+        if($needsIdentity -or $numberChanged){Save-MapFile -State $state -Path $current}
+        return $current
+    }
+    Save-MapFile -State $state -Path $canonical
+    Write-Host ("Legacy map adopted into disk-specific file: {0}" -f $canonical) -ForegroundColor Yellow
+    return $canonical
 }
 
 function Get-DefaultWizardMapPath {
     param([Parameter(Mandatory=$true)]$DiskObject)
-    [string]$stem=([regex]::Replace(([string]$DiskObject.FriendlyName).Trim(),'[^A-Za-z0-9]+','-')).Trim('-')
-    if([string]::IsNullOrWhiteSpace($stem)){$stem='Disk'+[string]$DiskObject.Number}
-    if($stem.Length -gt 42){$stem=$stem.Substring(0,42).Trim('-')}
-    return Join-Path (Get-Location).Path ($stem+'-good-map-v4.json')
+    [string]$base=(Get-Location).Path
+    if((Get-LocalPathDiskNumber -Path $base) -eq [int]$DiskObject.Number){$base=Get-WizardSafeMapDirectory}
+    return Join-Path $base (Get-WizardMapFileName -DiskObject $DiskObject)
 }
 
 function Select-WizardDisk {
@@ -4422,6 +5009,8 @@ function Select-WizardDisk {
     [int]$n=-1
     if(-not [int]::TryParse($answer,[ref]$n)){Write-Host 'Invalid disk number.' -ForegroundColor Red;Start-Sleep -Seconds 1;return $false}
     try{$d=Get-Disk -Number $n -ErrorAction Stop}catch{Write-Host $_.Exception.Message -ForegroundColor Red;Start-Sleep -Seconds 1;return $false}
+    $diskId=Get-DiskIdentityInfo -DiskObject $d
+    if(-not [bool]$diskId.Stable){Write-Warning 'Windows exposed no serial, UniqueId, or PNP identity for this disk. AdaptiveDisk will keep it separate by current Disk Number, but automatic identity across reconnects cannot be guaranteed.'}
     $script:WizardDiskNumber=$n
     $script:WizardMapPath=$null
     $candidates=@(Find-WizardMapsForDisk -DiskObject $d)
@@ -4443,6 +5032,9 @@ function Select-WizardDisk {
     }else{
         $script:WizardMapPath=Get-DefaultWizardMapPath -DiskObject $d
     }
+    $script:WizardMapPath=Ensure-WizardMapOffSourceDisk -MapPath $script:WizardMapPath -DiskObject $d
+    $script:WizardMapPath=Ensure-WizardCanonicalMapPath -MapPath $script:WizardMapPath -DiskObject $d
+    Initialize-WizardDestination
     return $true
 }
 
@@ -4468,14 +5060,22 @@ function Invoke-WizardPrepareMap {
     [int]$completed=Get-WizardCompletedDepth
     [int64]$sample=[int64]$SampleMiB*$script:MiB
     $rows=@(Get-ScanAccuracyRows -DiskSize ([int64]$d.Size) -SampleBytes $sample -DiskObject $d -CompletedDepth $completed)
+    [string]$storedTimeoutProfile=''
+    if($completed -gt 0 -and (Test-Path -LiteralPath $script:WizardMapPath)){
+        try{$storedTimeoutProfile=Get-MapTimeoutProfileName -State (Get-CachedWizardMapState -Path $script:WizardMapPath)}catch{}
+    }
     Clear-Host
     Write-Host 'Prepare / Update Disk Map' -ForegroundColor Cyan
     Write-Host ("Disk {0} | {1} | {2} | {3} | {4}" -f $d.Number,(Get-DiskDriveLetters -Number $d.Number),$d.FriendlyName,(Format-Bytes ([int64]$d.Size)),(Get-DiskMediaProfile -DiskObject $d).Kind)
     Write-Host ("Map: {0}" -f $script:WizardMapPath)
     if($completed -gt 0){Write-Host ("Completed depth: {0}" -f $completed) -ForegroundColor Green}
+    if(-not [string]::IsNullOrWhiteSpace($storedTimeoutProfile)){Write-Host ("Timeout Speed: {0} (stored in map; use R to change)" -f $storedTimeoutProfile) -ForegroundColor DarkCyan}
     Write-Host ''
     if($rows.Count -gt 0){Write-Host ("Clean-disk ETA basis: {0} ~{1:N0} MB/s. BAD/recovery time is additional." -f $rows[0].MediaKind,$rows[0].SpeedMBps) -ForegroundColor DarkYellow}
-    foreach($r in $rows){
+    $testRow=@($rows | Where-Object {$_.TestingOnly})[0]
+    [string]$testState=if($completed -ge [int]$testRow.Depth){'DONE'}else{'    '}
+    Write-Host ("[T] Super Fast (TESTING ONLY) depth {0,2} | gap {1,10} | ~{2,6:N2}% sampled | remaining ~{3} {4}" -f $testRow.Depth,(Format-Bytes $testRow.ActualGap),$testRow.SamplePct,(Format-ScanDuration $testRow.EstimatedSeconds),$testState) -ForegroundColor Yellow
+    foreach($r in @($rows | Where-Object {-not $_.TestingOnly})){
         [string]$state=if($completed -ge [int]$r.Depth){'DONE'}else{'    '}
         Write-Host ("[{0}] {1,-10} depth {2,2} | gap {3,10} | ~{4,6:N2}% sampled | remaining ~{5} {6}" -f $r.Choice,$r.Name,$r.Depth,(Format-Bytes $r.ActualGap),$r.SamplePct,(Format-ScanDuration $r.EstimatedSeconds),$state)
     }
@@ -4486,11 +5086,22 @@ function Invoke-WizardPrepareMap {
     [bool]$restartNow=$false
     if($choice -match '^(?i:r)$'){
         $restartNow=$true
-        $choice=Read-Host 'Accuracy for restarted map [1-5, default 2]'
+        $choice=Read-Host 'Accuracy for restarted map [1-5, T testing, default 2]'
     }
     if([string]::IsNullOrWhiteSpace($choice)){$choice='2'}
     [int]$acc=0
-    if(-not [int]::TryParse($choice,[ref]$acc) -or $acc -lt 1 -or $acc -gt 5){Write-Host 'Invalid choice.' -ForegroundColor Red;Start-Sleep -Seconds 1;return}
+    if($choice -match '^(?i:t)$'){$acc=6}
+    elseif(-not [int]::TryParse($choice,[ref]$acc) -or $acc -lt 1 -or $acc -gt 5){Write-Host 'Invalid choice.' -ForegroundColor Red;Start-Sleep -Seconds 1;return}
+    if($restartNow -or $completed -le 0 -or -not (Test-Path -LiteralPath $script:WizardMapPath)){
+        $tp=Select-TimeoutSpeed -Default 'Normal'
+        if([string]$tp.Name -eq 'Auto'){
+            [void](Start-AutoTimeoutBenchmark)
+        }else{
+            [void](Set-TimeoutSpeedProfile -Name ([string]$tp.Name))
+        }
+    }else{
+        try{[void](Use-MapTimeoutSettings -State (Get-CachedWizardMapState -Path $script:WizardMapPath))}catch{}
+    }
     $script:Disk=[int]$d.Number
     $script:Map=$script:WizardMapPath
     $script:Accuracy=$acc
@@ -4587,35 +5198,205 @@ function Select-WizardSourceRoot {
     return ('{0}:\' -f [char]$parts[$n-1].DriveLetter)
 }
 
+function Get-WizardDestinationStatePath {
+    param([Parameter(Mandatory=$true)][string]$MapPath)
+    $full=Resolve-LocalFilePath -Path $MapPath
+    $dir=[IO.Path]::GetDirectoryName($full)
+    $name=[IO.Path]::GetFileNameWithoutExtension($full)
+    return [IO.Path]::Combine($dir,($name+'.destination.json'))
+}
+
+function Save-WizardDestinationState {
+    param([Parameter(Mandatory=$true)][string]$MapPath,[Parameter(Mandatory=$true)][string]$DestinationPath)
+    $ctx=Get-VolumeContextForCopy -Path $DestinationPath
+    $path=Get-WizardDestinationStatePath -MapPath $MapPath
+    $x=[pscustomobject]@{
+        FormatVersion=1
+        ToolVersion=$script:ToolVersion
+        UpdatedUtc=[DateTime]::UtcNow.ToString('o')
+        DestinationPath=[IO.Path]::GetFullPath($DestinationPath)
+        DestinationDiskNumber=[int]$ctx.DiskNumber
+        DestinationDiskSerial=[string]$ctx.DiskSerialNumber
+        DestinationDrive=([string]$ctx.DriveLetter+':')
+    }
+    $tmp=$path+'.tmp'
+    [IO.File]::WriteAllText($tmp,($x|ConvertTo-Json -Depth 4),[Text.UTF8Encoding]::new($false))
+    if([IO.File]::Exists($path)){
+        try{[IO.File]::Replace($tmp,$path,$null)}catch{[IO.File]::Copy($tmp,$path,$true);[IO.File]::Delete($tmp)}
+    }else{[IO.File]::Move($tmp,$path)}
+}
+
+function Load-WizardDestinationState {
+    param([Parameter(Mandatory=$true)][string]$MapPath,[Parameter(Mandatory=$true)][int]$SourceDiskNumber)
+    $path=Get-WizardDestinationStatePath -MapPath $MapPath
+    if(-not [IO.File]::Exists($path)){return $null}
+    try{
+        $x=Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
+        [string]$dst=[string]$x.DestinationPath
+        if([string]::IsNullOrWhiteSpace($dst)){return $null}
+        $ctx=Get-VolumeContextForCopy -Path $dst
+        if([int]$ctx.DiskNumber -eq $SourceDiskNumber){return $null}
+        return [IO.Path]::GetFullPath($dst)
+    }catch{return $null}
+}
+
+function Initialize-WizardDestination {
+    $script:WizardDestinationPath=$null
+    if($script:WizardDiskNumber -lt 0 -or [string]::IsNullOrWhiteSpace($script:WizardMapPath)){return}
+    $saved=Load-WizardDestinationState -MapPath $script:WizardMapPath -SourceDiskNumber $script:WizardDiskNumber
+    if(-not [string]::IsNullOrWhiteSpace($saved)){$script:WizardDestinationPath=$saved;return}
+
+    # Backward compatibility: adopt the destination from an existing Copy report.
+    try{
+        $report=Get-CopyReportPath -MapPath $script:WizardMapPath
+        if([IO.File]::Exists($report)){
+            $legacy=Get-CopyReportHeaderValue -ReportPath $report -Name 'Destination'
+            if(-not [string]::IsNullOrWhiteSpace($legacy)){
+                $ctx=Get-VolumeContextForCopy -Path $legacy
+                if([int]$ctx.DiskNumber -ne $script:WizardDiskNumber){
+                    $script:WizardDestinationPath=[IO.Path]::GetFullPath($legacy)
+                    Save-WizardDestinationState -MapPath $script:WizardMapPath -DestinationPath $script:WizardDestinationPath
+                }
+            }
+        }
+    }catch{}
+}
+
+function Resolve-WizardDestinationPath {
+    param([Parameter(Mandatory=$true)][string]$Root,[string]$DirectoryInput='')
+    $rootFull=[IO.Path]::GetFullPath($Root)
+    if([string]::IsNullOrWhiteSpace($DirectoryInput)){return $rootFull}
+    [string]$raw=$DirectoryInput.Trim()
+    [string]$candidate=''
+    if($raw -match '^[A-Za-z]:[\\/]'){$candidate=[IO.Path]::GetFullPath($raw)}
+    else{$candidate=[IO.Path]::GetFullPath((Join-Path $rootFull $raw.TrimStart([char[]]@('\','/'))))}
+    if(-not ([IO.Path]::GetPathRoot($candidate) -ieq [IO.Path]::GetPathRoot($rootFull))){throw 'Destination directory must stay on the selected destination drive.'}
+    return $candidate
+}
+
+function Get-StableMachineRecoveryTag {
+    [string]$seed=''
+    try{$seed=[string](Get-ItemPropertyValue -LiteralPath 'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Cryptography' -Name 'MachineGuid' -ErrorAction Stop)}catch{}
+    if([string]::IsNullOrWhiteSpace($seed)){
+        try{$seed=[string]((Get-CimInstance Win32_ComputerSystemProduct -ErrorAction Stop | Select-Object -First 1).UUID)}catch{}
+    }
+    if([string]::IsNullOrWhiteSpace($seed)){$seed=[string]$env:COMPUTERNAME}
+    if([string]::IsNullOrWhiteSpace($seed)){$seed='AdaptiveDisk-UnknownMachine'}
+    $sha=[Security.Cryptography.SHA256]::Create()
+    try{
+        $bytes=[Text.Encoding]::UTF8.GetBytes($seed)
+        $hex=([BitConverter]::ToString($sha.ComputeHash($bytes))).Replace('-','')
+        return $hex.Substring(0,5).ToUpperInvariant()
+    }finally{$sha.Dispose()}
+}
+
+function Resolve-BootSystemDestinationRoot {
+    param([Parameter(Mandatory=$true)][string]$Path)
+    $full=[IO.Path]::GetFullPath($Path)
+    $root=[IO.Path]::GetPathRoot($full)
+    if([string]::IsNullOrWhiteSpace($root)){return $full}
+    if($full.TrimEnd('\') -ine $root.TrimEnd('\')){return $full}
+    try{
+        $ctx=Get-VolumeContextForCopy -Path $root
+        $disk=Get-Disk -Number ([int]$ctx.DiskNumber) -ErrorAction Stop
+        if([bool]$disk.IsBoot -or [bool]$disk.IsSystem){
+            return [IO.Path]::GetFullPath((Join-Path $root ('ar-'+(Get-StableMachineRecoveryTag))))
+        }
+    }catch{}
+    return $full
+}
+
+function Confirm-NonEmptyDestination {
+    param([Parameter(Mandatory=$true)][string]$Path)
+    if(-not [IO.Directory]::Exists($Path)){return $true}
+    [bool]$nonEmpty=$false
+    try{$nonEmpty=(@(Get-ChildItem -LiteralPath $Path -Force -ErrorAction Stop | Select-Object -First 1).Count -gt 0)}catch{$nonEmpty=$true}
+    if(-not $nonEmpty){return $true}
+    Write-Host ''
+    Write-Host 'WARNING: THE SELECTED DESTINATION DIRECTORY IS NOT EMPTY.' -ForegroundColor Red
+    Write-Host 'Recovered files will be written into the same directory tree as files already present there.' -ForegroundColor Red
+    Write-Host 'Existing unrelated files are not deleted.' -ForegroundColor Red
+    Write-Host 'A same-path file with matching size and timestamp is skipped; a conflicting same-path file may be replaced.' -ForegroundColor Red
+    Write-Host 'Recovered and pre-existing files can therefore be mixed, and conflicting files can be overwritten.' -ForegroundColor Red
+    $answer=Read-Host 'Type Y to use this non-empty destination'
+    return ($answer -match '^(?i:y)$')
+}
+
 function Select-WizardDestinationRoot {
-    param([Parameter(Mandatory=$true)][int]$SourceDiskNumber,[Parameter(Mandatory=$true)][string]$SourceRoot)
+    param([Parameter(Mandatory=$true)][int]$SourceDiskNumber)
     $rows=[System.Collections.Generic.List[object]]::new()
     foreach($v in @(Get-Volume -ErrorAction SilentlyContinue | Where-Object {$null -ne $_.DriveLetter -and [string]$_.DriveLetter -ne '' -and [int64]$_.Size -gt 0} | Sort-Object DriveLetter)){
         [char]$letter=[char]$v.DriveLetter
-        if((('{0}:\' -f $letter)) -ieq $SourceRoot){continue}
         try{$part=Get-Partition -DriveLetter $letter -ErrorAction Stop;$d=Get-Disk -Number ([int]$part.DiskNumber) -ErrorAction Stop}catch{continue}
         if([int]$d.Number -eq $SourceDiskNumber){continue}
-        $rows.Add([pscustomobject]@{Root=('{0}:\' -f $letter);Disk=[int]$d.Number;Model=[string]$d.FriendlyName;Size=[int64]$v.Size;Free=[int64]$v.SizeRemaining;FS=[string]$v.FileSystem})
+        $rows.Add([pscustomobject]@{Root=('{0}:\' -f $letter);Disk=[int]$d.Number;Model=[string]$d.FriendlyName;Size=[int64]$v.Size;Free=[int64]$v.SizeRemaining;FS=[string]$v.FileSystem;Boot=[bool]$d.IsBoot;System=[bool]$d.IsSystem})
     }
     if($rows.Count -eq 0){throw 'No destination drive-letter volume was found on another physical disk.'}
     Write-Host ''
-    Write-Host 'Select destination:' -ForegroundColor Cyan
+    Write-Host 'Select destination disk / volume:' -ForegroundColor Cyan
     for($i=0;$i -lt $rows.Count;$i++){
         $x=$rows[$i]
         Write-Host ("[{0}] {1} | Disk {2} | {3} | free {4} / {5} | {6}" -f ($i+1),$x.Root,$x.Disk,$x.Model,(Format-Bytes $x.Free),(Format-Bytes $x.Size),$x.FS)
     }
     $a=Read-Host 'Destination [default 1]';if([string]::IsNullOrWhiteSpace($a)){$a='1'}
     [int]$n=1;if(-not [int]::TryParse($a,[ref]$n) -or $n -lt 1 -or $n -gt $rows.Count){throw 'Invalid destination choice.'}
-    return [string]$rows[$n-1].Root
+    [string]$root=[string]$rows[$n-1].Root
+    Write-Host ''
+    Write-Host ("Selected destination: {0} | Disk {1} | {2}" -f $root,$rows[$n-1].Disk,$rows[$n-1].Model) -ForegroundColor Green
+    Write-Host 'You may recover directly to the drive root or into a directory on this drive.' -ForegroundColor DarkGray
+    $sub=Read-Host ("Directory on {0} [Enter = root; example Recovery\Disk1]" -f $root)
+    $dst=Resolve-WizardDestinationPath -Root $root -DirectoryInput $sub
+    if([string]::IsNullOrWhiteSpace($sub) -and ([bool]$rows[$n-1].Boot -or [bool]$rows[$n-1].System)){
+        $protected=Resolve-BootSystemDestinationRoot -Path $dst
+        if($protected -ine $dst){
+            $dst=$protected
+            Write-Host ("Boot/system root protected; destination set to: {0}" -f $dst) -ForegroundColor Yellow
+        }
+    }
+    if([IO.Directory]::Exists($dst)){
+        if(-not (Confirm-NonEmptyDestination -Path $dst)){Write-Host 'Destination selection cancelled.' -ForegroundColor Yellow;return $null}
+    }else{[void][IO.Directory]::CreateDirectory($dst)}
+    return $dst
+}
+
+function Set-WizardDestination {
+    if(-not (Ensure-WizardSelection)){return $false}
+    Clear-Host
+    Write-Host 'Set Destination Disk / Directory' -ForegroundColor Cyan
+    $dst=Select-WizardDestinationRoot -SourceDiskNumber $script:WizardDiskNumber
+    if([string]::IsNullOrWhiteSpace([string]$dst)){return $false}
+    $ctx=Get-VolumeContextForCopy -Path $dst
+    if([int]$ctx.DiskNumber -eq $script:WizardDiskNumber){throw 'Destination cannot be on the selected source physical disk.'}
+    $script:WizardDestinationPath=[IO.Path]::GetFullPath($dst)
+    if(-not [string]::IsNullOrWhiteSpace($script:WizardMapPath)){Save-WizardDestinationState -MapPath $script:WizardMapPath -DestinationPath $script:WizardDestinationPath}
+    Write-Host ''
+    Write-Host ("Destination saved: {0}" -f $script:WizardDestinationPath) -ForegroundColor Green
+    return $true
+}
+
+function Ensure-WizardDestination {
+    if(-not [string]::IsNullOrWhiteSpace($script:WizardDestinationPath)){
+        try{
+            $ctx=Get-VolumeContextForCopy -Path $script:WizardDestinationPath
+            if([int]$ctx.DiskNumber -ne $script:WizardDiskNumber){
+                if(-not [IO.Directory]::Exists($script:WizardDestinationPath)){[void][IO.Directory]::CreateDirectory($script:WizardDestinationPath)}
+                return [string]$script:WizardDestinationPath
+            }
+        }catch{}
+        $script:WizardDestinationPath=$null
+    }
+    if(-not (Set-WizardDestination)){return $null}
+    return [string]$script:WizardDestinationPath
 }
 
 function Invoke-WizardCopy {
     if(-not (Ensure-WizardSelection)){return}
     if([string]::IsNullOrWhiteSpace($script:WizardMapPath) -or -not (Test-Path -LiteralPath $script:WizardMapPath)){Write-Host 'Prepare the disk map first.' -ForegroundColor Yellow;Start-Sleep -Seconds 1;return}
-    $copyState=Get-CopyWorkflowOutcome -MapPath $script:WizardMapPath -State (Get-CachedWizardMapState -Path $script:WizardMapPath)
-    if($copyState.Found -and $copyState.Complete){Write-Host '';Write-Host 'Nothing to do: the normal Copy is already complete for the current recovery generation.' -ForegroundColor Green;Write-WizardRecommendation -Prefix 'Recommended next';Read-Host 'Press Enter to return'|Out-Null;return}
+    [string]$dst=Ensure-WizardDestination
+    if([string]::IsNullOrWhiteSpace($dst)){return}
+    $copyState=Get-CopyWorkflowOutcome -MapPath $script:WizardMapPath -State (Get-CachedWizardMapState -Path $script:WizardMapPath) -DestinationPath $dst
+    if($copyState.Found -and $copyState.Complete){Write-Host '';Write-Host 'Nothing to do: the normal Copy is already complete for this destination and recovery generation.' -ForegroundColor Green;Write-WizardRecommendation -Prefix 'Recommended next';Read-Host 'Press Enter to return'|Out-Null;return}
     [string]$src=Select-WizardSourceRoot -DiskNumber $script:WizardDiskNumber
-    [string]$dst=Select-WizardDestinationRoot -SourceDiskNumber $script:WizardDiskNumber -SourceRoot $src
     $script:Map=$script:WizardMapPath;$script:Source=$src;$script:Destination=$dst
     Invoke-GoodCopy
     $script:WizardMapCachePath=$null;$script:WizardMapCacheState=$null;$script:WizardMapCacheTime=[int64]-1
@@ -4645,7 +5426,7 @@ function Invoke-WizardSurgicalRecovery {
     Write-Host '[3] Deep - exhaustive multi-pass down to sector size (very slow on hard BAD areas)'
     $rm=Read-Host 'Mode [default 1]';if([string]::IsNullOrWhiteSpace($rm)){$rm='1'}
     $script:RecoveryMode=if($rm -eq '3'){'Deep'}elseif($rm -eq '2'){'Edge'}else{'Fast'}
-    [string]$dst=Select-WizardDestinationRoot -SourceDiskNumber $script:WizardDiskNumber -SourceRoot $src
+    [string]$dst=Ensure-WizardDestination
     $script:Map=$script:WizardMapPath;$script:Source=$src;$script:Destination=$dst
     Invoke-SurgicalBadRecovery
     Write-Host '';Write-WizardRecommendation -Prefix 'Recommended next'
@@ -4655,8 +5436,8 @@ function Invoke-WizardSurgicalRecovery {
 
 function Invoke-WizardRecoverUnmapped {
     if(-not (Ensure-WizardSelection)){return};if([string]::IsNullOrWhiteSpace($script:WizardMapPath) -or -not [IO.File]::Exists($script:WizardMapPath)){Write-Host 'Prepare the disk map first.' -ForegroundColor Yellow;return}
-    $report=Get-CopyReportPath -MapPath $script:WizardMapPath;$src=Get-CopyReportHeaderValue -ReportPath $report -Name 'Source';$dst=Get-CopyReportHeaderValue -ReportPath $report -Name 'Destination'
-    if([string]::IsNullOrWhiteSpace($src)){$src=Select-WizardSourceRoot -DiskNumber $script:WizardDiskNumber};if([string]::IsNullOrWhiteSpace($dst)){$dst=Select-WizardDestinationRoot -SourceDiskNumber $script:WizardDiskNumber -SourceRoot $src}
+    $report=Get-CopyReportPath -MapPath $script:WizardMapPath;$src=Get-CopyReportHeaderValue -ReportPath $report -Name 'Source';$dst=$script:WizardDestinationPath
+    if([string]::IsNullOrWhiteSpace($src)){$src=Select-WizardSourceRoot -DiskNumber $script:WizardDiskNumber};if([string]::IsNullOrWhiteSpace($dst)){$dst=Ensure-WizardDestination}
     $script:Map=$script:WizardMapPath;$script:Source=$src;$script:Destination=$dst;Invoke-RecoverUnmapped
     Write-Host '';Write-WizardRecommendation -Prefix 'Recommended next';Read-Host 'Press Enter to return to the wizard'|Out-Null
 }
@@ -4671,18 +5452,18 @@ function Invoke-WizardRefine {
 
 function Invoke-WizardVerify {
     if(-not (Ensure-WizardSelection)){return};if([string]::IsNullOrWhiteSpace($script:WizardMapPath)){return};$report=Get-CopyReportPath -MapPath $script:WizardMapPath
-    $src=Get-CopyReportHeaderValue -ReportPath $report -Name 'Source';$dst=Get-CopyReportHeaderValue -ReportPath $report -Name 'Destination';if([string]::IsNullOrWhiteSpace($src)){$src=Select-WizardSourceRoot -DiskNumber $script:WizardDiskNumber};if([string]::IsNullOrWhiteSpace($dst)){$dst=Select-WizardDestinationRoot -SourceDiskNumber $script:WizardDiskNumber -SourceRoot $src}
+    $src=Get-CopyReportHeaderValue -ReportPath $report -Name 'Source';$dst=$script:WizardDestinationPath;if([string]::IsNullOrWhiteSpace($src)){$src=Select-WizardSourceRoot -DiskNumber $script:WizardDiskNumber};if([string]::IsNullOrWhiteSpace($dst)){$dst=Ensure-WizardDestination}
     Write-Host '';Write-Host 'Verify mode:' -ForegroundColor Cyan;Write-Host '[1] Fast - existence + size (recommended)';Write-Host '[2] Full - timed SHA256 source vs destination';Write-Host '[3] Destination - SHA256 manifest only, no source data reads';$a=Read-Host 'Mode [default 1]';$script:VerifyMode=if($a -eq '2'){'Full'}elseif($a -eq '3'){'Destination'}else{'Fast'}
-    $vo=Get-VerifyWorkflowOutcome -MapPath $script:WizardMapPath -State (Get-CachedWizardMapState -Path $script:WizardMapPath) -Mode $script:VerifyMode;if($vo.Complete){Write-Host '';Write-Host ("Nothing to do: $($script:VerifyMode) Verify is already complete for the current recovery generation.") -ForegroundColor Green;Write-WizardRecommendation -Prefix 'Recommended next';Read-Host 'Press Enter to return'|Out-Null;return}
+    $vo=Get-VerifyWorkflowOutcome -MapPath $script:WizardMapPath -State (Get-CachedWizardMapState -Path $script:WizardMapPath) -Mode $script:VerifyMode -DestinationPath $dst;if($vo.Complete){Write-Host '';Write-Host ("Nothing to do: $($script:VerifyMode) Verify is already complete for the current recovery generation.") -ForegroundColor Green;Write-WizardRecommendation -Prefix 'Recommended next';Read-Host 'Press Enter to return'|Out-Null;return}
     $script:Map=$script:WizardMapPath;$script:Source=$src;$script:Destination=$dst;Invoke-AdaptiveVerify;Write-Host '';Write-WizardRecommendation -Prefix 'Recommended next';Read-Host 'Press Enter to return to the wizard'|Out-Null
 }
 
 function Invoke-WizardHtmlReport {
-    if(-not (Ensure-WizardSelection)){return};if([string]::IsNullOrWhiteSpace($script:WizardMapPath)){return};$script:Map=$script:WizardMapPath;$script:Destination=$null;[void](Export-AdaptiveHtmlReport);Read-Host 'Press Enter to return to the wizard'|Out-Null
+    if(-not (Ensure-WizardSelection)){return};if([string]::IsNullOrWhiteSpace($script:WizardMapPath)){return};$script:Map=$script:WizardMapPath;$script:Destination=$script:WizardDestinationPath;[void](Export-AdaptiveHtmlReport);Read-Host 'Press Enter to return to the wizard'|Out-Null
 }
 
 function Invoke-WizardFinalSummary {
-    if(-not (Ensure-WizardSelection)){return};if([string]::IsNullOrWhiteSpace($script:WizardMapPath)){return};$script:Map=$script:WizardMapPath;$script:Destination=$null;Show-FinalRecoverySummary;Read-Host 'Press Enter to return to the wizard'|Out-Null
+    if(-not (Ensure-WizardSelection)){return};if([string]::IsNullOrWhiteSpace($script:WizardMapPath)){return};$script:Map=$script:WizardMapPath;$script:Destination=$script:WizardDestinationPath;Show-FinalRecoverySummary;Read-Host 'Press Enter to return to the wizard'|Out-Null
 }
 
 function Get-DatedLostOutputPath {
@@ -4762,6 +5543,7 @@ function Show-WizardStatus {
     $d=Get-Disk -Number $script:WizardDiskNumber -ErrorAction Stop
     Write-Host ("Disk: Disk {0} | {1} | {2} | {3}" -f $d.Number,(Get-DiskDriveLetters -Number $d.Number),$d.FriendlyName,(Format-Bytes ([int64]$d.Size)))
     Write-Host ("Map:  {0}" -f $script:WizardMapPath)
+    Write-Host ("Destination: {0}" -f $(if([string]::IsNullOrWhiteSpace($script:WizardDestinationPath)){'none'}else{$script:WizardDestinationPath}))
     if(-not [string]::IsNullOrWhiteSpace($script:WizardMapPath) -and (Test-Path -LiteralPath $script:WizardMapPath)){
         $st=Get-CachedWizardMapState -Path $script:WizardMapPath;[int64]$bb=Get-RangeBytes -Ranges $st.BadRanges;[int]$depth=if($null -ne $st.PSObject.Properties['Progress']){[int]$st.Progress.LastCompletedDepth}else{0};[int]$runtime=if($null -ne $st.PSObject.Properties['RuntimeDiscoveries']){@($st.RuntimeDiscoveries).Count}else{0}
         Write-Host ("Map state: completed={0} | depth={1} | rev={5} | recovery-gen={6} | BAD {2} in {3:N0} ranges | runtime discoveries {4:N0}" -f $st.Completed,$depth,(Format-Bytes $bb),@($st.BadRanges).Count,$runtime,(Get-MapRevision -State $st),(Get-RecoveryGeneration -State $st))
@@ -4786,7 +5568,22 @@ function Ensure-MapWorkflowMetadata {
     if($null -eq $State.PSObject.Properties['MapRevision']){$State|Add-Member -NotePropertyName MapRevision -NotePropertyValue ([int64]1)}
     if($null -eq $State.PSObject.Properties['MapRevisionReason']){$State|Add-Member -NotePropertyName MapRevisionReason -NotePropertyValue 'LegacyMap'}
     if($null -eq $State.PSObject.Properties['RecoveryGeneration']){$State|Add-Member -NotePropertyName RecoveryGeneration -NotePropertyValue ([int64]1)}
+    if($null -eq $State.PSObject.Properties['MapPurpose']){
+        [string]$purpose='Recovery'
+        # 0.9.10/0.9.11 introduced Super Fast before MapPurpose was persisted.
+        # Infer those completed testing maps from their completed target depth.
+        try{
+            if(([string]$State.ToolVersion -eq '0.9.10' -or [string]$State.ToolVersion -eq '0.9.11') -and [bool]$State.Completed -and $null -ne $State.Disk -and $null -ne $State.Parameters){
+                [int64]$sz=[int64]$State.Disk.SizeBytes;[int64]$sample=[int64]$State.Parameters.SampleBytes
+                [int]$done=if($null -ne $State.Progress -and $null -ne $State.Progress.PSObject.Properties['LastCompletedDepth']){[int]$State.Progress.LastCompletedDepth}else{[int]$State.Parameters.DiscoveryDepth}
+                $tp=Select-ScanAccuracy -DiskSize $sz -SampleBytes $sample -RequestedChoice 6
+                if($done -eq [int]$tp.Depth){$purpose='TestingOnly'}
+            }
+        }catch{}
+        $State|Add-Member -NotePropertyName MapPurpose -NotePropertyValue $purpose
+    }
 }
+function Get-MapPurpose { param([Parameter(Mandatory=$true)]$State) Ensure-MapWorkflowMetadata -State $State;return [string]$State.MapPurpose }
 function Get-MapRevision { param([Parameter(Mandatory=$true)]$State) Ensure-MapWorkflowMetadata -State $State;return [int64]$State.MapRevision }
 function Get-RecoveryGeneration { param([Parameter(Mandatory=$true)]$State) Ensure-MapWorkflowMetadata -State $State;return [int64]$State.RecoveryGeneration }
 function Bump-MapRevision {
@@ -4816,30 +5613,41 @@ function Get-SurgicalWorkset {
 }
 
 function Get-CopyWorkflowOutcome {
-    param([Parameter(Mandatory=$true)][string]$MapPath,$State=$null)
+    param([Parameter(Mandatory=$true)][string]$MapPath,$State=$null,[string]$DestinationPath='')
     if($null -eq $State){$State=Load-MapFile -Path $MapPath};$report=Get-CopyReportPath -MapPath $MapPath
-    if(-not [IO.File]::Exists($report)){return [pscustomobject]@{Found=$false;Complete=$false;Stale=$true;Errors=-1;Unresolved=-1;ReportPath=$report}}
-    [int64]$errors=-1;[int64]$unresolved=-1;[int64]$reportGeneration=0;[bool]$final=$false
+    if(-not [IO.File]::Exists($report)){return [pscustomobject]@{Found=$false;Complete=$false;Stale=$true;Errors=-1;Unresolved=-1;ReportPath=$report;DestinationMismatch=$false;ReportDestination=''}}
+    [int64]$errors=-1;[int64]$unresolved=-1;[int64]$reportGeneration=0;[bool]$final=$false;[string]$reportDestination=''
     foreach($line in [IO.File]::ReadLines($report)){
-        if($line -match '^RecoveryGeneration:\s*([0-9]+)'){$reportGeneration=[int64]$Matches[1]}
+        if($line -match '^Destination:\s*(.+)$'){$reportDestination=$Matches[1].Trim()}
+        elseif($line -match '^RecoveryGeneration:\s*([0-9]+)'){$reportGeneration=[int64]$Matches[1]}
         elseif($line -match '^Errors:\s*([0-9.,]+)'){$v=([string]$Matches[1]-replace '[^0-9]','');if($v){$errors=[int64]$v}}
         elseif($line -match '^Recovery unresolved:\s*([0-9.,]+)'){$v=([string]$Matches[1]-replace '[^0-9]','');if($v){$unresolved=[int64]$v}}
         elseif($line -match '^FINAL STATE\t'){$final=$true;if($line -match 'RECOVERY_GENERATION=([0-9]+)'){$reportGeneration=[int64]$Matches[1]};if($line -match 'ERRORS=([0-9]+)'){$errors=[int64]$Matches[1]};if($line -match 'UNRESOLVED=([0-9]+)'){$unresolved=[int64]$Matches[1]}}
     }
     [int64]$currentGeneration=Get-RecoveryGeneration -State $State
     [bool]$stale=if($reportGeneration -gt 0){$reportGeneration -lt $currentGeneration}else{[IO.File]::GetLastWriteTimeUtc($report) -lt [IO.File]::GetLastWriteTimeUtc((Resolve-LocalFilePath -Path $MapPath))}
+    [bool]$destinationMismatch=$false
+    if(-not [string]::IsNullOrWhiteSpace($DestinationPath)){
+        try{$destinationMismatch=([IO.Path]::GetFullPath($reportDestination).TrimEnd('\\') -ine [IO.Path]::GetFullPath($DestinationPath).TrimEnd('\\'))}catch{$destinationMismatch=$true}
+    }
+    if($destinationMismatch){$stale=$true}
     [bool]$complete=(-not $stale -and $errors -eq 0 -and $unresolved -eq 0)
-    return [pscustomobject]@{Found=$true;Complete=$complete;Stale=$stale;Errors=$errors;Unresolved=$unresolved;ReportPath=$report;Generation=$reportGeneration;FinalMarker=$final}
+    return [pscustomobject]@{Found=$true;Complete=$complete;Stale=$stale;Errors=$errors;Unresolved=$unresolved;ReportPath=$report;Generation=$reportGeneration;FinalMarker=$final;DestinationMismatch=$destinationMismatch;ReportDestination=$reportDestination}
 }
 
 function Get-VerifyWorkflowOutcome {
-    param([Parameter(Mandatory=$true)][string]$MapPath,$State=$null,[string]$Mode='')
-    if($null -eq $State){$State=Load-MapFile -Path $MapPath};$path=Get-VerifyReportPath -MapPath $MapPath;if(-not [IO.File]::Exists($path)){return [pscustomobject]@{Found=$false;Complete=$false;Mode='';Generation=0}}
-    [bool]$complete=$false;[string]$vm='';[int64]$gen=0;[int64]$mismatch=0;[int64]$missing=0
-    foreach($line in [IO.File]::ReadLines($path)){if($line -match '^Mode:\s*(.+)$'){$vm=$Matches[1].Trim()};if($line -match '^RecoveryGeneration:\s*([0-9]+)'){$gen=[int64]$Matches[1]};if($line -match '^VERIFY COMPLETE\t'){$complete=$true;if($line -match 'RECOVERY_GENERATION=([0-9]+)'){$gen=[int64]$Matches[1]};if($line -match 'MODE=([^\t]+)'){$vm=$Matches[1]};if($line -match 'MISMATCH=([0-9]+)'){$mismatch=[int64]$Matches[1]};if($line -match 'MISSING=([0-9]+)'){$missing=[int64]$Matches[1]}}}
+    param([Parameter(Mandatory=$true)][string]$MapPath,$State=$null,[string]$Mode='',[string]$DestinationPath='')
+    if($null -eq $State){$State=Load-MapFile -Path $MapPath};$path=Get-VerifyReportPath -MapPath $MapPath;if(-not [IO.File]::Exists($path)){return [pscustomobject]@{Found=$false;Complete=$false;Mode='';Generation=0;DestinationMismatch=$false}}
+    [bool]$complete=$false;[string]$vm='';[int64]$gen=0;[int64]$mismatch=0;[int64]$missing=0;[string]$reportDestination=''
+    foreach($line in [IO.File]::ReadLines($path)){if($line -match '^Mode:\s*(.+)$'){$vm=$Matches[1].Trim()};if($line -match '^Destination:\s*(.+)$'){$reportDestination=$Matches[1].Trim()};if($line -match '^RecoveryGeneration:\s*([0-9]+)'){$gen=[int64]$Matches[1]};if($line -match '^VERIFY COMPLETE\t'){$complete=$true;if($line -match 'RECOVERY_GENERATION=([0-9]+)'){$gen=[int64]$Matches[1]};if($line -match 'MODE=([^\t]+)'){$vm=$Matches[1]};if($line -match 'MISMATCH=([0-9]+)'){$mismatch=[int64]$Matches[1]};if($line -match 'MISSING=([0-9]+)'){$missing=[int64]$Matches[1]}}}
     if($gen -lt (Get-RecoveryGeneration -State $State)){$complete=$false}
     if(-not [string]::IsNullOrWhiteSpace($Mode) -and $vm -ne $Mode){$complete=$false}
-    return [pscustomobject]@{Found=$true;Complete=$complete;Mode=$vm;Generation=$gen;Mismatch=$mismatch;Missing=$missing;Path=$path}
+    [bool]$destinationMismatch=$false
+    if(-not [string]::IsNullOrWhiteSpace($DestinationPath)){
+        try{$destinationMismatch=([IO.Path]::GetFullPath($reportDestination).TrimEnd('\\') -ine [IO.Path]::GetFullPath($DestinationPath).TrimEnd('\\'))}catch{$destinationMismatch=$true}
+        if($destinationMismatch){$complete=$false}
+    }
+    return [pscustomobject]@{Found=$true;Complete=$complete;Mode=$vm;Generation=$gen;Mismatch=$mismatch;Missing=$missing;Path=$path;DestinationMismatch=$destinationMismatch;ReportDestination=$reportDestination}
 }
 
 function Get-RefineStatePath { param([Parameter(Mandatory=$true)][string]$MapPath) $f=Resolve-LocalFilePath -Path $MapPath;return [IO.Path]::Combine([IO.Path]::GetDirectoryName($f),([IO.Path]::GetFileNameWithoutExtension($f)+'.refine-state.json')) }
@@ -4858,11 +5666,13 @@ function Get-WizardRecommendationInfo {
     if([string]::IsNullOrWhiteSpace($script:WizardMapPath) -or -not (Test-Path -LiteralPath $script:WizardMapPath)){return [pscustomobject]@{Text='Prepare the disk map.';Reason='No map exists for the selected disk.';Code='MAP'}}
     try{
         $st=Get-CachedWizardMapState -Path $script:WizardMapPath;if(-not [bool]$st.Completed){return [pscustomobject]@{Text='Continue / complete the disk map.';Reason='The selected map is not complete.';Code='MAP'}}
-        $copy=Get-CopyWorkflowOutcome -MapPath $script:WizardMapPath -State $st;if(-not $copy.Found -or -not $copy.Complete){return [pscustomobject]@{Text='Copy recoverable files.';Reason=$(if($copy.Stale){'The copy state predates recoverable map-generation changes.'}elseif($copy.Errors -gt 0 -or $copy.Unresolved -gt 0){'The last copy left source-read errors or unresolved files.'}else{'No completed copy state exists.'});Code='COPY'}}
+        if((Get-MapPurpose -State $st) -eq 'TestingOnly'){return [pscustomobject]@{Text='Upgrade the disk map with Fast or better.';Reason='Super Fast is TESTING ONLY and is intentionally too sparse for real recovery decisions. Manual recovery commands remain available for functional testing.';Code='MAP'}}
+        if([string]::IsNullOrWhiteSpace($script:WizardDestinationPath)){return [pscustomobject]@{Text='Set the destination disk / directory.';Reason='No persistent recovery destination is configured for this map.';Code='DEST'}}
+        $copy=Get-CopyWorkflowOutcome -MapPath $script:WizardMapPath -State $st -DestinationPath $script:WizardDestinationPath;if(-not $copy.Found -or -not $copy.Complete){return [pscustomobject]@{Text='Copy recoverable files.';Reason=$(if($copy.DestinationMismatch){'The configured destination differs from the destination of the last completed Copy.'}elseif($copy.Stale){'The copy state predates recoverable map-generation changes.'}elseif($copy.Errors -gt 0 -or $copy.Unresolved -gt 0){'The last copy left source-read errors or unresolved files.'}else{'No completed copy state exists.'});Code='COPY'}}
         $lost=@(Get-LostEntriesFromReport -ReportPath $copy.ReportPath);$um=@($lost|Where-Object {$_.Category -eq 'UNMAPPED'})
-        if($um.Count -gt 0){$uo=Get-UnmappedRecoveryOutcome -MapPath $script:WizardMapPath -CopyReportPath $copy.ReportPath -CurrentUnmappedCount $um.Count;if(-not [bool]$uo.Exhausted){return [pscustomobject]@{Text='Recover UNMAPPED files via NTFS File ID.';Reason=("{0:N0} UNMAPPED candidates have not been exhausted for the current state." -f $um.Count);Code='UNMAPPED'}}}
-        $bad=@($lost|Where-Object {$_.Category -eq 'BAD'});if($bad.Count -gt 0){$dst=Get-CopyReportHeaderValue -ReportPath $copy.ReportPath -Name 'Destination';if(-not [string]::IsNullOrWhiteSpace($dst)){try{$root=Get-ArRecoveryRoot -DestinationPath $dst;$ars=Read-ArState -ArRoot $root;$ard=Get-ArStateDictionary -State $ars;$ws=Get-SurgicalWorkset -BadEntries $bad -ArStateDictionary $ard -ArRoot $root -Mode Fast -RecoveryGeneration (Get-RecoveryGeneration -State $st);if(@($ws.Pending).Count -gt 0){return [pscustomobject]@{Text='Continue Fast Surgical Recovery.';Reason=("{0:N0} BAD files are still pending for the current recovery generation." -f (@($ws.Pending).Count));Code='SURGICAL'}}}catch{return [pscustomobject]@{Text='Run Fast Surgical Recovery.';Reason=("{0:N0} BAD files remain and recovery state could not be resolved." -f $bad.Count);Code='SURGICAL'}}}}
-        $verify=Get-VerifyWorkflowOutcome -MapPath $script:WizardMapPath -State $st;if(-not $verify.Complete){return [pscustomobject]@{Text='Verify copied files.';Reason='No completed verification exists for the current recovery generation.';Code='VERIFY'}}
+        if($um.Count -gt 0){$uo=Get-UnmappedRecoveryOutcome -MapPath $script:WizardMapPath -CopyReportPath $copy.ReportPath -CurrentUnmappedCount $um.Count -DestinationPath $script:WizardDestinationPath;if(-not [bool]$uo.Exhausted){return [pscustomobject]@{Text='Recover UNMAPPED files via NTFS File ID.';Reason=("{0:N0} UNMAPPED candidates have not been exhausted for the current state." -f $um.Count);Code='UNMAPPED'}}}
+        $bad=@($lost|Where-Object {$_.Category -eq 'BAD'});if($bad.Count -gt 0){$dst=$script:WizardDestinationPath;if([string]::IsNullOrWhiteSpace($dst)){$dst=Get-CopyReportHeaderValue -ReportPath $copy.ReportPath -Name 'Destination'};if(-not [string]::IsNullOrWhiteSpace($dst)){try{$root=Get-ArRecoveryRoot -DestinationPath $dst;$ars=Read-ArState -ArRoot $root;$ard=Get-ArStateDictionary -State $ars;$ws=Get-SurgicalWorkset -BadEntries $bad -ArStateDictionary $ard -ArRoot $root -Mode Fast -RecoveryGeneration (Get-RecoveryGeneration -State $st);if(@($ws.Pending).Count -gt 0){return [pscustomobject]@{Text='Continue Fast Surgical Recovery.';Reason=("{0:N0} BAD files are still pending for the current recovery generation." -f (@($ws.Pending).Count));Code='SURGICAL'}}}catch{return [pscustomobject]@{Text='Run Fast Surgical Recovery.';Reason=("{0:N0} BAD files remain and recovery state could not be resolved." -f $bad.Count);Code='SURGICAL'}}}}
+        $verify=Get-VerifyWorkflowOutcome -MapPath $script:WizardMapPath -State $st -DestinationPath $script:WizardDestinationPath;if(-not $verify.Complete){return [pscustomobject]@{Text='Verify copied files.';Reason='No completed verification exists for the current recovery generation.';Code='VERIFY'}}
         if($verify.Mismatch -gt 0 -or $verify.Missing -gt 0){return [pscustomobject]@{Text='Recovery workflow complete - review Verify findings.';Reason=("Verify completed with {0:N0} mismatches and {1:N0} missing destination files. It will not be recommended in a loop." -f $verify.Mismatch,$verify.Missing);Code='DONE_REVIEW'}}
         return [pscustomobject]@{Text='Recovery workflow complete.';Reason='Copy is complete, UNMAPPED recovery is exhausted, Fast Surgical Recovery has no pending files, and Verify is complete. Refine/Edge/Deep/HTML are optional.';Code='DONE'}
     }catch{return [pscustomobject]@{Text='Review disk/map status.';Reason=$_.Exception.Message;Code='STATUS'}}
@@ -4897,9 +5707,11 @@ function Invoke-AdaptiveDiskWizard {
     $script:WizardDiskNumber=if($Disk -ge 0){[int]$Disk}else{-1}
     $script:WizardMapPath=if(-not [string]::IsNullOrWhiteSpace($Map)){Resolve-LocalFilePath -Path $Map}else{$null}
     $script:WizardMapCachePath=$null;$script:WizardMapCacheState=$null;$script:WizardMapCacheTime=[int64]-1
+    $script:WizardDestinationPath=$null
     if($script:WizardDiskNumber -ge 0 -and [string]::IsNullOrWhiteSpace($script:WizardMapPath)){
         try{$d=Get-Disk -Number $script:WizardDiskNumber -ErrorAction Stop;$c=@(Find-WizardMapsForDisk -DiskObject $d);if($c.Count -gt 0){$script:WizardMapPath=$c[0].FullName}else{$script:WizardMapPath=Get-DefaultWizardMapPath -DiskObject $d}}catch{}
     }
+    if($script:WizardDiskNumber -ge 0){Initialize-WizardDestination}
     while($true){
         Clear-Host
         Write-Host ("AdaptiveDisk {0}" -f $script:ToolVersion) -ForegroundColor Cyan
@@ -4908,39 +5720,43 @@ function Invoke-AdaptiveDiskWizard {
         if($script:WizardDiskNumber -ge 0){
             try{$d=Get-Disk -Number $script:WizardDiskNumber -ErrorAction Stop;Write-Host ("Selected: Disk {0} | {1} | {2} | {3}" -f $d.Number,(Get-DiskDriveLetters -Number $d.Number),$d.FriendlyName,(Format-Bytes ([int64]$d.Size)));Write-Host ("Map:      {0}" -f $script:WizardMapPath)}catch{Write-Host 'Selected disk is no longer available.' -ForegroundColor Yellow}
         }else{Write-Host 'Selected: none'}
+        Write-Host ("Destination: {0}" -f $(if([string]::IsNullOrWhiteSpace($script:WizardDestinationPath)){'none'}else{$script:WizardDestinationPath}))
         Write-WizardRecommendation -Prefix 'Recommended'
-        if($script:WizardDiskNumber -lt 0){Write-Host 'Action: Use [1] List and Select Disk.' -ForegroundColor Yellow}
+        if($script:WizardDiskNumber -lt 0){Write-Host 'Action: Use [1] List and Select Source Disk.' -ForegroundColor Yellow}
+        elseif([string]::IsNullOrWhiteSpace($script:WizardDestinationPath) -and (Get-WizardRecommendationInfo).Code -eq 'DEST'){Write-Host 'Action: Use [2] Set Destination Disk / Directory.' -ForegroundColor Yellow}
         Write-Host ''
-        Write-Host '[1] List and Select Disk'
-        Write-Host '[2] Prepare / Update Disk Map'
-        Write-Host '[3] Show Disk Map'
-        Write-Host '[4] Copy Recoverable Files'
-        Write-Host '[5] Show Lost / Bad Files'
-        Write-Host '[6] Surgical Recovery'
-        Write-Host '[7] Recover UNMAPPED via NTFS File ID'
-        Write-Host '[8] Refine BAD Boundaries'
-        Write-Host '[9] Verify Copied Files'
-        Write-Host '[10] Status / Report'
-        Write-Host '[11] Export HTML Report'
-        Write-Host '[12] Final Recovery Summary'
-        Write-Host '[13] Self-Test'
+        Write-Host '[1] List and Select Source Disk'
+        Write-Host '[2] Set Destination Disk / Directory'
+        Write-Host '[3] Prepare / Update Disk Map'
+        Write-Host '[4] Show Disk Map'
+        Write-Host '[5] Copy Recoverable Files'
+        Write-Host '[6] Show Lost / Bad Files'
+        Write-Host '[7] Surgical Recovery'
+        Write-Host '[8] Recover UNMAPPED via NTFS File ID'
+        Write-Host '[9] Refine BAD Boundaries'
+        Write-Host '[10] Verify Copied Files'
+        Write-Host '[11] Status / Report'
+        Write-Host '[12] Export HTML Report'
+        Write-Host '[13] Final Recovery Summary'
+        Write-Host '[14] Self-Test'
         Write-Host '[0] Exit'
         $a=Read-Host 'Choice'
         try{
             switch($a){
                 '1'{[void](Select-WizardDisk)}
-                '2'{Invoke-WizardPrepareMap}
-                '3'{Show-WizardMap}
-                '4'{Invoke-WizardCopy}
-                '5'{Show-WizardLost}
-                '6'{Invoke-WizardSurgicalRecovery}
-                '7'{Invoke-WizardRecoverUnmapped}
-                '8'{Invoke-WizardRefine}
-                '9'{Invoke-WizardVerify}
-                '10'{Show-WizardStatus}
-                '11'{Invoke-WizardHtmlReport}
-                '12'{Invoke-WizardFinalSummary}
-                '13'{Invoke-SelfTestV040;Read-Host 'Press Enter to return'|Out-Null}
+                '2'{if(Set-WizardDestination){Read-Host 'Press Enter to return to the wizard'|Out-Null}}
+                '3'{Invoke-WizardPrepareMap}
+                '4'{Show-WizardMap}
+                '5'{Invoke-WizardCopy}
+                '6'{Show-WizardLost}
+                '7'{Invoke-WizardSurgicalRecovery}
+                '8'{Invoke-WizardRecoverUnmapped}
+                '9'{Invoke-WizardRefine}
+                '10'{Invoke-WizardVerify}
+                '11'{Show-WizardStatus}
+                '12'{Invoke-WizardHtmlReport}
+                '13'{Invoke-WizardFinalSummary}
+                '14'{Invoke-SelfTestV040;Read-Host 'Press Enter to return'|Out-Null}
                 '0'{return}
             }
         }catch{Write-Host '';Write-Host ("ERROR: {0}" -f $_.Exception.Message) -ForegroundColor Red;Read-Host 'Press Enter to continue'|Out-Null}
@@ -4951,7 +5767,7 @@ function Invoke-AdaptiveDiskWizard {
 function Invoke-SelfTestV040 {
     $tmp=Join-Path $env:TEMP ("AdaptiveDisk-selftest-"+[guid]::NewGuid().ToString('N')+'.json')
     try{
-        $fake=[pscustomobject]@{UpdatedUtc=$null;FormatVersion=4;ToolVersion=$script:ToolVersion;Algorithm='GoodFirstRecoveryGated';Disk=[pscustomobject]@{SizeBytes=[int64]1000;BytesPerSector=1};Completed=$true;Progress=[pscustomobject]@{LastCompletedDepth=[int]16;TargetDepth=[int]16};Statistics=[pscustomobject]@{SamplesTested=0;GoodSamples=0;BadSamples=0;SlowSamples=0;TimeoutSamples=0;FatalTimeoutSamples=0;ErrorSamples=0};Probes=@();Evidence=@();BadRanges=@([pscustomobject]@{StartBytes=[int64]200;EndBytesExclusive=[int64]300},[pscustomobject]@{StartBytes=[int64]280;EndBytesExclusive=[int64]400});GoodRanges=@()}
+        $fake=[pscustomobject]@{UpdatedUtc=$null;FormatVersion=4;ToolVersion=$script:ToolVersion;Algorithm='GoodFirstRecoveryGated';Disk=[pscustomobject]@{SizeBytes=[int64]1000;BytesPerSector=1};Completed=$true;Progress=[pscustomobject]@{LastCompletedDepth=[int]16;TargetDepth=[int]16};Statistics=[pscustomobject]@{SamplesTested=0;GoodSamples=0;BadSamples=0;TimeoutSamples=0;FatalTimeoutSamples=0;ErrorSamples=0};Probes=@();Evidence=@();BadRanges=@([pscustomobject]@{StartBytes=[int64]200;EndBytesExclusive=[int64]300},[pscustomobject]@{StartBytes=[int64]280;EndBytesExclusive=[int64]400});GoodRanges=@()}
         if((Assert-SurgicalMapReady -State $fake) -ne 16){throw 'Surgical completed-map prerequisite failed.'}
         $incomplete=[pscustomobject]@{Completed=$false;Progress=[pscustomobject]@{LastCompletedDepth=[int]15;TargetDepth=[int]16}}
         $blocked=$false;try{[void](Assert-SurgicalMapReady -State $incomplete)}catch{$blocked=$true}
@@ -4968,6 +5784,14 @@ function Invoke-SelfTestV040 {
         if(($level4 -join ',') -ne ($expected4 -join ',')){throw "Dyadic level failed: $($level4 -join ',')"}
         $acc=Select-ScanAccuracy -DiskSize ([int64]4000787030016) -SampleBytes ([int64]1048576) -RequestedChoice 2
         if($acc.Depth -lt 15 -or $acc.Depth -gt 17){throw "Accuracy planner failed: depth $($acc.Depth)."}
+        $tVeryFast=Get-TimeoutSpeedProfile -Name VeryFast;$tFast=Get-TimeoutSpeedProfile -Name Fast;$tNormal=Get-TimeoutSpeedProfile -Name Normal;$tSlow=Get-TimeoutSpeedProfile -Name Slow;$tVerySlow=Get-TimeoutSpeedProfile -Name VerySlow
+        if([int]$tVeryFast.TimeoutMs -ne 500 -or [int]$tVeryFast.CancelWaitMs -ne 500){throw 'Very Fast timeout profile regression.'}
+        if([int]$tFast.TimeoutMs -ne 750 -or [int]$tFast.CancelWaitMs -ne 750){throw 'Fast timeout profile regression.'}
+        if([int]$tNormal.TimeoutMs -ne 2000 -or [int]$tNormal.CancelWaitMs -ne 1500){throw 'Normal timeout profile regression.'}
+        if([int]$tSlow.TimeoutMs -ne 5000 -or [int]$tSlow.CancelWaitMs -ne 3000){throw 'Slow timeout profile regression.'}
+        if([int]$tVerySlow.TimeoutMs -ne 10000 -or [int]$tVerySlow.CancelWaitMs -ne 5000){throw 'Very Slow timeout profile regression.'}
+        $tpState=[pscustomobject]@{Parameters=[pscustomobject]@{TimeoutProfile='Normal';TimeoutMs=2000;CancelWaitMs=1500}}
+        if((Get-MapTimeoutProfileName -State $tpState) -ne 'Normal'){throw 'Stored timeout profile regression.'}
         $bridge=[pscustomobject]@{Disk=[pscustomobject]@{SizeBytes=[int64]1000};Probes=@([pscustomobject]@{OffsetBytes=[int64]100;Class='BAD'},[pscustomobject]@{OffsetBytes=[int64]200;Class='BAD'},[pscustomobject]@{OffsetBytes=[int64]300;Class='GOOD'});BadRanges=@()}
         Bridge-BadRuns -State $bridge -SampleBytes 10
         if($bridge.BadRanges.Count -ne 1 -or [int64]$bridge.BadRanges[0].StartBytes -ne 100 -or [int64]$bridge.BadRanges[0].EndBytesExclusive -ne 210){throw 'BAD-BAD bridge logic failed.'}
@@ -4986,9 +5810,9 @@ function Invoke-SelfTestV040 {
         if($planner.Count -ne 8){throw "Planner list build failed: $($planner.Count)."}
         # 0.3.2 maps did not persist Win32Error/Message/SessionRecovered in cached probe records.
         # Verify that 0.3.5 can resume them without touching the disk.
-        $legacyState=[pscustomobject]@{Probes=@();Statistics=[pscustomobject]@{SamplesTested=[int64]0;GoodSamples=[int64]0;BadSamples=[int64]0;SlowSamples=[int64]0;TimeoutSamples=[int64]0;FatalTimeoutSamples=[int64]0;ErrorSamples=[int64]0};Evidence=@()}
+        $legacyState=[pscustomobject]@{Probes=@();Statistics=[pscustomobject]@{SamplesTested=[int64]0;GoodSamples=[int64]0;BadSamples=[int64]0;TimeoutSamples=[int64]0;FatalTimeoutSamples=[int64]0;ErrorSamples=[int64]0};Evidence=@()}
         $legacyCache=@{'123'=[pscustomobject]@{OffsetBytes=[int64]123;LengthBytes=[int64]1048576;Class='GOOD';Status='Good';DurationMs=[int64]1;Reason='Legacy032'}}
-        $legacyProbe=Invoke-GoodProbe -Session ([pscustomobject]@{}) -State $legacyState -Cache $legacyCache -Offset 123 -Length 1048576 -Timeout 750 -CancelWait 750 -SlowThreshold 500 -DiskSize 10000000 -SectorSize 1
+        $legacyProbe=Invoke-GoodProbe -Session ([pscustomobject]@{}) -State $legacyState -Cache $legacyCache -Offset 123 -Length 1048576 -Timeout 750 -CancelWait 750 -DiskSize 10000000 -SectorSize 1
         if([int]$legacyProbe.Win32Error -ne 0 -or -not [bool]$legacyProbe.SessionRecovered){throw '0.3.2 cached-probe compatibility failed.'}
         Save-MapFile -State $fake -Path $tmp; $r=Load-MapFile -Path $tmp
         if([int]$r.FormatVersion -ne 4){throw 'Checkpoint I/O failed.'}
@@ -5095,8 +5919,25 @@ function Invoke-SelfTestV040 {
             if(@($lost|Where-Object {$_.Path -eq 'recovered.bin'}).Count -ne 0){throw 'Lost-report recovery resolution failed.'}
         }finally{if(Test-Path -LiteralPath $lostReport){Remove-Item -LiteralPath $lostReport -Force}}
 
+        # 0.9.9 regression: identical model/size disks must never share a map identity or filename.
+        $diskA=[pscustomobject]@{Number=0;FriendlyName='WDC WD40EFRX-68WT0N0';SerialNumber='WD-WCC4E1346938';UniqueId='TEST-UNIQUE-A';Size=[int64]4000787030016;BusType='SATA'}
+        $diskB=[pscustomobject]@{Number=1;FriendlyName='WDC WD40EFRX-68WT0N0';SerialNumber='WD-WCC4E1341099';UniqueId='TEST-UNIQUE-B';Size=[int64]4000787030016;BusType='SATA'}
+        $idA=Get-DiskIdentityInfo -DiskObject $diskA;$idB=Get-DiskIdentityInfo -DiskObject $diskB
+        if([string]$idA.Identity -eq [string]$idB.Identity){throw 'Disk identity collision regression.'}
+        $nameA=Get-WizardMapFileName -DiskObject $diskA;$nameB=Get-WizardMapFileName -DiskObject $diskB
+        if($nameA -eq $nameB){throw 'Identical-model disks received the same map filename.'}
+        $legacyA=[pscustomobject]@{Disk=[pscustomobject]@{Number=99;FriendlyName='WDC WD40EFRX-68WT0N0';SerialNumber='WD-WCC4E1346938';SizeBytes=[int64]4000787030016}}
+        if(-not (Test-MapDiskIdentity -State $legacyA -DiskObject $diskA)){throw 'Legacy serial map adoption regression.'}
+        if(Test-MapDiskIdentity -State $legacyA -DiskObject $diskB){throw 'Legacy map cross-disk rejection regression.'}
+
         $rough=Get-ScanEstimateSeconds -DiskSize ([int64]4000787030016) -SampleBytes ([int64]1048576) -TargetDepth 16 -CompletedDepth 0 -SpeedMBps 30
         if($rough -lt 2100 -or $rough -gt 2500){throw "Clean scan ETA model failed: $rough seconds."}
+        if((Format-ScanDuration 2291) -ne '00:38:11'){throw "ETA formatter regression: expected 00:38:11, got $(Format-ScanDuration 2291)."}
+        if((Format-ScanDuration 9163) -ne '02:32:43'){throw "ETA formatter regression: expected 02:32:43, got $(Format-ScanDuration 9163)."}
+        $timeoutClass=Get-RawReadClassification -NativeStatus 'Timeout'
+        if(-not [bool]$timeoutClass.IsBad){throw 'Timeout BAD classification regression.'}
+        $testPreset=Select-ScanAccuracy -DiskSize ([int64]4000787030016) -SampleBytes ([int64]1048576) -RequestedChoice 6
+        if(-not $testPreset.TestingOnly -or [int]$testPreset.Depth -gt 10 -or [double]$testPreset.SamplePct -gt 0.05){throw 'Super Fast testing preset regression.'}
         $gridState=[pscustomobject]@{Disk=[pscustomobject]@{SizeBytes=[int64]1000};Completed=$true;Probes=@();BadRanges=@([pscustomobject]@{StartBytes=[int64]400;EndBytesExclusive=[int64]500});RuntimeDiscoveries=@([pscustomobject]@{RangeStartBytes=[int64]700;RangeEndBytesExclusive=[int64]800})}
         $grid=@(Get-WizardAsciiGrid -State $gridState -Width 10 -Rows 2)
         if($grid.Count -ne 2 -or (($grid -join '') -notmatch '\|') -or (($grid -join '') -notmatch '!')){throw 'Adaptive ASCII wizard map failed.'}
@@ -5126,6 +5967,29 @@ function Invoke-SelfTestV040 {
         }finally{try{Remove-Item -LiteralPath $arTmp -Recurse -Force}catch{}}
         $hdrTmp=$tmp+'.header';[IO.File]::WriteAllText($hdrTmp,"AdaptiveDisk Copy Report`r`nSource: E:\`r`nDestination: F:\`r`nInventory: test`r`n",[Text.UTF8Encoding]::new($false))
         try{if((Get-CopyReportHeaderValue -ReportPath $hdrTmp -Name 'Destination') -ne 'F:\'){throw 'Copy-report header parser regression.'}}finally{Remove-Item -LiteralPath $hdrTmp -Force}
+        $dstTest=Resolve-WizardDestinationPath -Root 'F:\' -DirectoryInput 'Recovery\Disk1'
+        if($dstTest -ne 'F:\Recovery\Disk1'){throw "Destination directory resolver regression: $dstTest"}
+        $dstRootTest=Resolve-WizardDestinationPath -Root 'F:\' -DirectoryInput ''
+        if($dstRootTest -ne 'F:\'){throw "Destination root resolver regression: $dstRootTest"}
+        # 0.9.7 regression: StrictMode must not treat the typed destination candidate as an uninitialized read.
+        $dstShortDirTest=Resolve-WizardDestinationPath -Root 'C:\' -DirectoryInput 'artest'
+        if($dstShortDirTest -ne 'C:\artest'){throw "Destination short-directory resolver regression: $dstShortDirTest"}
+        # 0.9.11 regression: machine recovery tag is stable and exactly 5 uppercase hex characters.
+        $machineTag1=Get-StableMachineRecoveryTag;$machineTag2=Get-StableMachineRecoveryTag
+        if($machineTag1 -ne $machineTag2 -or $machineTag1 -notmatch '^[0-9A-F]{5}$'){throw "Stable machine recovery tag regression: $machineTag1 / $machineTag2"}
+
+        # 0.9.8 regression: a newer checkpoint sidecar must remain usable when the primary map cannot be replaced.
+        $cpMap=$tmp+'.checkpoint-map.json';$cpSide=$cpMap+'.checkpoint'
+        try{
+            $old=[pscustomobject]@{FormatVersion=4;UpdatedUtc=[DateTime]::UtcNow.AddMinutes(-2).ToString('o');Marker='PRIMARY'}
+            $new=[pscustomobject]@{FormatVersion=4;UpdatedUtc=[DateTime]::UtcNow.AddMinutes(-1).ToString('o');Marker='CHECKPOINT'}
+            [IO.File]::WriteAllText($cpMap,($old|ConvertTo-Json),[Text.UTF8Encoding]::new($false))
+            [IO.File]::WriteAllText($cpSide,($new|ConvertTo-Json),[Text.UTF8Encoding]::new($false))
+            $cpLoaded=Load-MapFile -Path $cpMap
+            if([string]$cpLoaded.Marker -ne 'CHECKPOINT'){throw 'Map checkpoint precedence regression.'}
+        }finally{foreach($x in @($cpMap,$cpSide)){if([IO.File]::Exists($x)){try{[IO.File]::Delete($x)}catch{}}}}
+        $mapNameTest=Get-WizardMapFileName -DiskObject ([pscustomobject]@{Number=1;FriendlyName='WDC WD40EFRX-68WT0N0';SerialNumber='WD-TEST123';UniqueId='SELFTEST-UNIQUE';Size=[int64]4000787030016})
+        if($mapNameTest -notmatch 'WD-TEST123'){throw 'Default map filename serial-disambiguation regression.'}
 
         # Recommendation-loop regression: once all currently remaining UNMAPPED candidates have already
         # failed a fresh File-ID recovery attempt, do not recommend the same action again until map/copy state changes.
@@ -5162,7 +6026,7 @@ function Invoke-SelfTestV040 {
         if([int64]$acctTest.SurgicalProcessed -ne 1887 -or [int64]$acctTest.SurgicalPending -ne 0 -or [int64]$acctTest.StillWithoutRecoveredOutput -ne 1859){throw 'Final recovery accounting regression.'}
 
         Write-Host 'AdaptiveDisk self-test passed.' -ForegroundColor Green
-        Write-Host 'Parser load, native ReadAt ABI, progressive dyadic levels, accuracy planner, recovery gating, absolute exponential escape, GOOD/BAD bridge logic, ASCII report data, and existing-map replace/overwrite, MFT inventory API, persistent FRN+stable-metadata extent cache, failed-chunk physical mapping, runtime BAD reclassification, automatic recovery-pass planning, final-state Lost reporting, wizard ASCII/paging helpers, clean-scan ETA planning, surgical timed-range recovery helpers, scan-style recovery escape, persistent surgical resume state, NTFS File-ID recovery API, UNMAPPED recommendation-loop suppression, workflow revision/generation state, surgical pending-workset/no-op logic, sane file-based surgical ETA, verification/report completion markers, final recovery accounting, completed-map recovery guard, and checkpoint I/O are working.'
+        Write-Host 'Parser load, native ReadAt ABI, progressive dyadic levels, accuracy planner, recovery gating, absolute exponential escape, GOOD/BAD bridge logic, ASCII report data, and existing-map replace/overwrite, MFT inventory API, persistent FRN+stable-metadata extent cache, failed-chunk physical mapping, runtime BAD reclassification, automatic recovery-pass planning, final-state Lost reporting, wizard ASCII/paging helpers, clean-scan ETA planning and duration formatting, selectable Very Fast/Fast/Normal/Slow/Very Slow/Auto timeout profiles, Super Fast testing preset, surgical timed-range recovery helpers, scan-style recovery escape, persistent surgical resume state, NTFS File-ID recovery API, UNMAPPED recommendation-loop suppression, workflow revision/generation state, surgical pending-workset/no-op logic, sane file-based surgical ETA, verification/report completion markers, final recovery accounting, strict-mode destination directory resolution, stable boot/system-root destination tagging, boot/system read-only source scanning, completed-map recovery guard, and checkpoint I/O are working.'
     } finally {if(Test-Path -LiteralPath $tmp){Remove-Item -LiteralPath $tmp -Force}}
 }
 
