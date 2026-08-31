@@ -56,7 +56,7 @@ param(
     [switch]$Restart,
     [switch]$Details,
 
-    [ValidateSet('Fast','Edge','Deep')]
+    [ValidateSet('Fast','Edge','Deep','Exact')]
     [string]$RecoveryMode = 'Fast',
 
     [ValidateSet('Fast','Full','Destination')]
@@ -172,7 +172,7 @@ Confirm-AdaptiveDiskDisclaimer
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-$script:ToolVersion = '0.9.22'
+$script:ToolVersion = '0.9.23'
 $script:ExplicitTimeoutThresholds = ($PSBoundParameters.ContainsKey('TimeoutMs') -or $PSBoundParameters.ContainsKey('CancelWaitMs'))
 $script:AutoTimeoutCalibration = $null
 $script:AutoTimeoutTimer = $null
@@ -4175,6 +4175,60 @@ function Invoke-SurgicalFileReadEdge {
     Write-Progress -Activity 'AdaptiveDisk Surgical Recovery' -Status ("FAST complete | {0}" -f $DisplayName) -PercentComplete 100
 }
 
+function Invoke-SurgicalFileReadExact {
+    param(
+        [Parameter(Mandatory=$true)][string]$SourcePath,[Parameter(Mandatory=$true)][IO.FileStream]$DestinationStream,
+        [Parameter(Mandatory=$true)]$Context,[int64]$Length,[Parameter(Mandatory=$true)]$Item,$BadRanges,
+        $RawSession,$State,[int64]$DiskSize,[int]$SectorSize,[int64]$AvoidOffset=0,[string]$DisplayName=''
+    )
+    if($Length -le 0){return}
+    if($SectorSize -le 0){$SectorSize=512}
+
+    $bad=@(Get-SurgicalBadLogicalRanges -Item $Item -BadRanges $BadRanges -Length $Length)
+    $good=@(Get-SurgicalGoodLogicalRanges -BadLogicalRanges $bad -Length $Length)
+    $exactTargets=[System.Collections.Generic.List[object]]::new()
+    foreach($r in $bad){$exactTargets.Add([pscustomobject]@{StartBytes=[int64]$r.StartBytes;EndBytesExclusive=[int64]$r.EndBytesExclusive})}
+
+    # Copy known-GOOD spans normally. Any unexpected failed portion is added to the sector-level pass.
+    [int64]$goodTotal=0;foreach($r in $good){$goodTotal+=[int64]$r.EndBytesExclusive-[int64]$r.StartBytes}
+    [int64]$goodDone=0
+    foreach($r in $good){
+        [int64]$pos=[int64]$r.StartBytes;[int64]$end=[int64]$r.EndBytesExclusive
+        while($pos -lt $end){
+            [int]$req=[int][Math]::Min([int64](4MB),[int64]($end-$pos))
+            $br=Invoke-SurgicalFastBlock -SourcePath $SourcePath -DestinationStream $DestinationStream -Context $Context -Offset $pos -Length $req -RawSession $RawSession -State $State -DiskSize $DiskSize -SectorSize $SectorSize -AvoidOffset $AvoidOffset
+            if(-not $br.Complete -and [int64]$br.FailedLength -gt 0){
+                $exactTargets.Add([pscustomobject]@{StartBytes=[int64]$br.FailedStart;EndBytesExclusive=[int64]($br.FailedStart+$br.FailedLength)})
+            }
+            $pos=[int64]($pos+$req);$goodDone=[int64]($goodDone+$req)
+            if($goodTotal -gt 0){Write-Progress -Activity 'AdaptiveDisk Surgical Recovery' -Status ("EXACT good-pass | {0}/{1} | {2}" -f (Format-Bytes $goodDone),(Format-Bytes $goodTotal),$DisplayName) -PercentComplete ([Math]::Min(100,[int](100.0*$goodDone/$goodTotal)))}
+        }
+    }
+
+    # Read every byte range that is known/suspected BAD at sector granularity.
+    $targets=@(Merge-SurgicalRanges -Ranges $exactTargets.ToArray())
+    [int64]$targetTotal=0;foreach($r in $targets){$targetTotal+=[int64]$r.EndBytesExclusive-[int64]$r.StartBytes}
+    [int64]$targetDone=0
+    foreach($r in $targets){
+        [int64]$pos=[int64]$r.StartBytes;[int64]$end=[int64]$r.EndBytesExclusive
+        while($pos -lt $end){
+            [int]$req=[int][Math]::Min([int64]$SectorSize,[int64]($end-$pos))
+            $br=Invoke-SurgicalFastBlock -SourcePath $SourcePath -DestinationStream $DestinationStream -Context $Context -Offset $pos -Length $req -RawSession $RawSession -State $State -DiskSize $DiskSize -SectorSize $SectorSize -AvoidOffset $AvoidOffset
+            [bool]$complete=[bool]$br.Complete;[int64]$bestGood=[int64]$br.GoodBytes
+            if(-not $complete){
+                [int64]$failedStart=[int64]($pos+$bestGood);[int64]$failedEnd=[int64]($pos+$req)
+                if($failedEnd -gt $failedStart){
+                    $Context.Unreadable.Add([pscustomobject]@{StartBytes=$failedStart;EndBytesExclusive=$failedEnd})
+                    $Context.UnreadableBytes=[int64]$Context.UnreadableBytes+[int64]($failedEnd-$failedStart)
+                }
+            }
+            $pos=[int64]($pos+$req);$targetDone=[int64]($targetDone+$req)
+            if($targetTotal -gt 0){Write-Progress -Activity 'AdaptiveDisk Surgical Recovery' -Status ("EXACT sector-pass | {0}/{1} | {2}" -f (Format-Bytes $targetDone),(Format-Bytes $targetTotal),$DisplayName) -PercentComplete ([Math]::Min(100,[int](100.0*$targetDone/$targetTotal)))}
+        }
+    }
+    Write-Progress -Activity 'AdaptiveDisk Surgical Recovery' -Status ("EXACT complete | {0}" -f $DisplayName) -PercentComplete 100
+}
+
 function Initialize-SurgicalEta {
     param([Parameter(Mandatory=$true)][Diagnostics.Stopwatch]$Watch,[int64]$TotalFiles)
     $script:SurgicalEtaRunWatch=$Watch
@@ -4294,7 +4348,7 @@ function Get-ArStatePath {
 
 function Get-RecoveryModeRank {
     param([string]$Mode)
-    switch(([string]$Mode).ToUpperInvariant()){'DEEP'{return 3}'EDGE'{return 2}default{return 1}}
+    switch(([string]$Mode).ToUpperInvariant()){'EXACT'{return 4}'DEEP'{return 3}'EDGE'{return 2}default{return 1}}
 }
 
 function Read-ArState {
@@ -4379,7 +4433,7 @@ function Invoke-SurgicalBadRecovery {
     Write-Host "Source:   $sourceRoot"
     Write-Host "Output:   $arRoot"
     Write-Host ("BAD files: {0:N0} | pending {1:N0} | prior FULL {2:N0} | PARTIAL {3:N0} | FAILED {4:N0}" -f $allBadEntries.Count,$badEntries.Count,$workset.Full,$workset.Partial,$workset.Failed)
-    if($RecoveryMode -eq 'Deep'){Write-Host 'Strategy: DEEP 4 MiB -> 1 MiB -> 256 KiB -> 64 KiB -> 16 KiB -> 4 KiB -> sector.'}elseif($RecoveryMode -eq 'Edge'){Write-Host 'Strategy: EDGE: copy GOOD spans, then one-pass trim known BAD spans from both edges.'}else{Write-Host 'Strategy: FAST: known BAD is never read; an unexpected GOOD failure triggers one scan-style local escape, map update, and jump over the new BAD island.'}
+    if($RecoveryMode -eq 'Exact'){Write-Host 'Strategy: EXACT: sector-level recovery of BAD file ranges.'}elseif($RecoveryMode -eq 'Deep'){Write-Host 'Strategy: DEEP 4 MiB -> 1 MiB -> 256 KiB -> 64 KiB -> 16 KiB -> 4 KiB -> sector.'}elseif($RecoveryMode -eq 'Edge'){Write-Host 'Strategy: EDGE: copy GOOD spans, then one-pass trim known BAD spans from both edges.'}else{Write-Host 'Strategy: FAST: known BAD is never read; an unexpected GOOD failure triggers one scan-style local escape, map update, and jump over the new BAD island.'}
     Write-Host 'Unreadable bytes are zero-filled.'
     Write-Host "Report:   $report";Write-Host ''
     if($badEntries.Count -eq 0){Write-Host 'Nothing to do: this recovery mode is already complete for the current recovery generation.' -ForegroundColor Green;Write-CopyReportLine -Path $report -Line 'NOOP`tPENDING=0';return}
@@ -4459,6 +4513,8 @@ function Invoke-SurgicalBadRecovery {
                     Invoke-SurgicalFileReadFast -SourcePath $sourcePath -DestinationStream $fs -Context $ctx -Length $length -Item $mapItem -BadRanges $state.BadRanges -RawSession $raw -State $state -DiskSize $diskSize -SectorSize $sectorSize -AvoidOffset $avoid -DisplayName $relative -SourceContext $src -MapPath $Map -RecoveryReportPath $report
                 }elseif($RecoveryMode -eq 'Edge' -and $null -ne $mapItem){
                     Invoke-SurgicalFileReadEdge -SourcePath $sourcePath -DestinationStream $fs -Context $ctx -Length $length -Item $mapItem -BadRanges $state.BadRanges -RawSession $raw -State $state -DiskSize $diskSize -SectorSize $sectorSize -AvoidOffset $avoid -DisplayName $relative
+                }elseif($RecoveryMode -eq 'Exact' -and $null -ne $mapItem){
+                    Invoke-SurgicalFileReadExact -SourcePath $sourcePath -DestinationStream $fs -Context $ctx -Length $length -Item $mapItem -BadRanges $state.BadRanges -RawSession $raw -State $state -DiskSize $diskSize -SectorSize $sectorSize -AvoidOffset $avoid -DisplayName $relative
                 }else{
                     Invoke-SurgicalFileRead -SourcePath $sourcePath -DestinationStream $fs -Context $ctx -Length $length -Levels $levels -RawSession $raw -State $state -DiskSize $diskSize -SectorSize $sectorSize -AvoidOffset $avoid -DisplayName $relative
                 }
@@ -5424,8 +5480,9 @@ function Invoke-WizardSurgicalRecovery {
     Write-Host '[1] Fast - recommended: never read known BAD; unexpected GOOD failure -> scan-style local escape'
     Write-Host '[2] Edge - try each known BAD span once from both edges'
     Write-Host '[3] Deep - exhaustive multi-pass down to sector size (very slow on hard BAD areas)'
+    Write-Host '[4] Exact — sector-level recovery for archives, databases and disk images. Slowest mode; zero-fills only sectors that remain unreadable.'
     $rm=Read-Host 'Mode [default 1]';if([string]::IsNullOrWhiteSpace($rm)){$rm='1'}
-    $script:RecoveryMode=if($rm -eq '3'){'Deep'}elseif($rm -eq '2'){'Edge'}else{'Fast'}
+    $script:RecoveryMode=if($rm -eq '4'){'Exact'}elseif($rm -eq '3'){'Deep'}elseif($rm -eq '2'){'Edge'}else{'Fast'}
     [string]$dst=Ensure-WizardDestination
     $script:Map=$script:WizardMapPath;$script:Source=$src;$script:Destination=$dst
     Invoke-SurgicalBadRecovery
